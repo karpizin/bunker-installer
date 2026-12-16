@@ -7,6 +7,10 @@ manifest still references pinned files on earlier RC tags. Those releases
 must remain publicly available. A source branch or component tag alone is
 not a product release.
 
+For the separately prepared Apple Silicon 1.2 installer, see
+[macOS 1.2 installation](docs/install-macos-1.2.md). This is not the Ubuntu
+installer below and does not imply the 1.2 assets are already published.
+
 The installer targets AMD Ryzen AI Max+ 395, verifies the signed disk budget,
 Vulkan, and Ubuntu 20.04, 22.04, 24.04, or 26.04. Full hardware acceptance was
 performed on the AMD target, not on every listed Ubuntu version. It provides separate
