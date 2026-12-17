@@ -105,22 +105,38 @@ service qualification checks are unchanged.
 
 ## 3. Assemble, seal and independently verify
 
-Write an immutable intake record for the exact bytes on the producer. Stage
-into a new private directory and hash the copy from the original pins.
-Record the intake readback, both plans and component
-receipts; retain the first failure if a gate refuses. The following
-**RC19-only example** uses the tools in this checkout; all referenced inputs
-and output locations must already be selected for this candidate:
+After the RC19 n8n repair and pair check pass, run the preparation command
+on the producer with the input root used for the binding (the producer's
+home), the private operator directory containing the four baseline TSVs
+used by the activation draft, and the repair work directory. Use a fresh,
+empty, owned mode-0700 directory for `PREPARED`. The command verifies both
+receipts against the repaired archive, retains the engine pin, updates only
+`module-n8n`, and regenerates the service plan. Basic must be identical and
+only the bridge image may change in Full. Every selected input must match
+its expected size and SHA-256; OCI pins also require the expected Linux
+AMD64 config.
 
 ```sh
-python3 -B verify-rc19-amd64-intake.py --root "$INPUT_ROOT" \
-  < "$BINDINGS" > "$INPUT_READBACK"
+python3 -B prepare-rc19-amd64-media-inputs.py --source "$INPUT_ROOT" \
+  --bindings-dir "$BASE_BINDINGS_DIR" --n8n-work "$N8N_REPAIR_WORK" \
+  --output-dir "$PREPARED"
+```
+
+Only a successful command with a complete `handoff.json` (written last)
+qualifies these files for staging. It records SHA-256 for the output
+controls and the component evidence. If verification or a write fails,
+retain the first error and any partial outputs without staging them.
+Stage into a new private directory; the stager hashes the copies again.
+
+```sh
+BINDINGS="$PREPARED/input-bindings.tsv"
+INPUT_READBACK="$PREPARED/input-readback.json"
 python3 -B stage-amd-rc19-payload.py --source "$INPUT_ROOT" --media "$MEDIA" \
   --bindings "$BINDINGS" --readback "$INPUT_READBACK" --receipt "$STAGING_RECEIPT"
 ```
 
 Give the reviewer the staged payload, the release layout and the reviewed
-driver and service plan at the fixed paths described in the
+driver and the generated `$PREPARED/amd395-rc19-services.json` at the fixed paths described in the
 [RC19 installer notes](install-amd-rc19.md#native-activation-handoff).
 The activatable manifest builder checks both profiles for every catalog model
 and binds each payload to the verified intake:

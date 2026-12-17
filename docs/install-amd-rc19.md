@@ -196,9 +196,12 @@ creates a new private work directory and uses the reviewed mode-repair recipe
 with no pull or network access. It checks the original archive and OCI config,
 keeps the original source and layers, and verifies that the repaired executable
 has mode 0555 and unchanged bytes as UID 10001. It rehashes the export and
-hands it to the pair probe in a separate private runtime. Use the resulting
-`module-n8n-binding.tsv` only after `pair-receipt.json` passes. These are local
-build and component receipts, not an installed F10 result.
+hands it to the pair probe in a separate private runtime. Keep
+`repair-receipt.json`, `pair-receipt.json` and `module-n8n-binding.tsv`
+together with the repaired archive. Pass that directory to
+[media input preparation](amd-release-runbook.md#3-assemble-seal-and-independently-verify);
+do not apply the binding by hand. These are local build and component
+receipts, not an installed F10 result.
 
 If the exact repaired archive is already available, run just the pair check
 in a fresh private runtime outside the media:

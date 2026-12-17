@@ -31,10 +31,10 @@ def parse_bindings(lines):
                "oci_config_digest": None if config == "-" else config}
 
 
-def check(root, row):
+def check(root, row, inspect=None):
     path = root / row["source"]
     try:
-        info = path.stat(follow_symlinks=False)
+        info = path.lstat()
         if path.resolve(strict=True) != path or not stat.S_ISREG(info.st_mode):
             return {"status": "refused_path"}
         if info.st_size != row["size_bytes"]:
@@ -44,7 +44,13 @@ def check(root, row):
             before = os.fstat(stream.fileno())
             if stable_key(before) != stable_key(info):
                 return {"status": "changed_while_opening"}
-            actual = hashlib.file_digest(stream, "sha256").hexdigest()
+            digest = hashlib.sha256()
+            for block in iter(lambda: stream.read(1 << 20), b""):
+                digest.update(block)
+            actual = digest.hexdigest()
+            if actual == row["sha256"] and inspect is not None:
+                stream.seek(0)
+                inspect(stream, row)
             after = os.fstat(stream.fileno())
         if stable_key(after) != stable_key(before):
             return {"status": "changed_during_hash"}
