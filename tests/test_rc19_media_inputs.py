@@ -1,4 +1,5 @@
 import errno
+import fcntl
 import hashlib
 import io
 import json
@@ -6,6 +7,7 @@ import os
 from pathlib import Path
 import runpy
 import tarfile
+from subprocess import CalledProcessError
 from types import SimpleNamespace
 
 import pytest
@@ -17,6 +19,7 @@ A, D, I, R = (P[key] for key in ("A", "D", "I", "R"))
 BRIDGE, ENGINE = P["BRIDGE"], P["ENGINE"]
 STAGE = runpy.run_path(str(ROOT / "stage-amd-rc19-payload.py"))
 LAYOUT = runpy.run_path(str(ROOT / "assemble-amd-rc19-layout.py"))
+PIPE = runpy.run_path(str(ROOT / "build-rc19-amd64-after-wiki.py"))
 
 
 def sha(raw):
@@ -51,7 +54,7 @@ def intake(tmp_path, monkeypatch):
 
     def make_row(role, rel, settings=None):
         path = source / rel
-        path.parent.mkdir(exist_ok=True)
+        path.parent.mkdir(mode=0o700, exist_ok=True)
         if settings is not None:
             config = image(path, {"os": "linux", "architecture": "amd64", "config": settings})
         else:
@@ -83,7 +86,9 @@ def intake(tmp_path, monkeypatch):
     pins = {}
     for role in sorted(roles - {BRIDGE}):
         suffix = ".zim" if role in D["WIKI_ROLES"] else ".tar" if role in oci else ".bin"
-        pins[role] = make_row(role, "payload/" + role + suffix, {"fixture": role} if role in oci else None)
+        rel = (f"{PIPE['CONTROL_DIR']}/{PIPE['CONTROLS'][role]}" if role in PIPE["CONTROLS"]
+               else "payload/" + role + suffix)
+        pins[role] = make_row(role, rel, {"fixture": role} if role in oci else None)
     pins[BRIDGE] = {"role": BRIDGE, "source": "payload/original-n8n.tar", "size_bytes": R["PARENT_BYTES"],
                     "sha256": I["N8N_UNUSABLE_ARCHIVE"], "oci_config_digest": I["N8N_UNUSABLE_CONFIG"]}
 
@@ -154,7 +159,17 @@ def test_qualified_pair_updates_only_bridge_and_feeds_staging(intake):
 
 
 @pytest.fixture
-def staged_intake(intake, monkeypatch):
+def fixture_manifest_driver(monkeypatch):
+    def load_fixture_driver(path):
+        assert Path(path) == ROOT / "amd395-rc19-activation-driver.py"
+        return D
+
+    monkeypatch.setitem(LAYOUT["MANIFEST"]["build"].__globals__, "runpy", SimpleNamespace(run_path=load_fixture_driver))
+    monkeypatch.setitem(LAYOUT["verified_controls"].__globals__, "PREPARE", P)
+
+
+@pytest.fixture
+def staged_intake(intake, fixture_manifest_driver):
     args, original, bridge = intake
     source, _, _, prepared = args
     P["prepare"](*args)
@@ -167,13 +182,111 @@ def staged_intake(intake, monkeypatch):
     receipt = prepared.parent / "stage-receipt.json"
     json_file(receipt, staged)
 
-    def load_fixture_driver(path):
-        assert Path(path) == ROOT / "amd395-rc19-activation-driver.py"
-        return D
-
-    monkeypatch.setitem(LAYOUT["MANIFEST"]["build"].__globals__, "runpy", SimpleNamespace(run_path=load_fixture_driver))
-    monkeypatch.setitem(LAYOUT["verified_controls"].__globals__, "PREPARE", P)
     return (prepared, media, receipt, review, {"basic": 300, "full": 600}), original | {BRIDGE: bridge}, staged
+
+
+@pytest.fixture
+def pipeline_intake(intake, fixture_manifest_driver, monkeypatch):
+    (source, operator, repaired, _), pins, _ = intake
+    stage = source / "retained"
+    wiki = stage / "wiki-completed"
+    runtime = wiki / "run"
+    work = source / "candidate"
+    for path in (stage, wiki, runtime, work):
+        path.mkdir(mode=0o700)
+    (stage / PIPE["LOCK"]).touch()
+    events = []
+    for lang in ("ru", "zh"):
+        checkpoint = runtime / "state" / "wiki-indexer" / lang / "checkpoint.json"
+        checkpoint.parent.mkdir(parents=True)
+        digest = pins["wiki-" + lang]["sha256"]
+        json_file(checkpoint, {"language": lang, "complete": True, "initial_start_id": 0,
+                               "index_generation": D["WIKI_E5_GENERATION"], "zim_sha256": digest,
+                               "next_entry_id": 3, "total_entries": 3, "indexed": 2, "skipped": 1})
+        events.append({"phase_result": {"language": lang, "complete": True, "archive_sha256": digest,
+                                        "checkpoint_scanned": 3, "archive_entries": 3, "exact_points": 2}})
+    events.extend(({"runtime": str(runtime)}, {"result": "full-selected-archives-measured",
+                   "installed_acceptance": False, "languages_completed": ["ru", "zh"],
+                   "collection": "wikipedia_gen_" + D["WIKI_E5_GENERATION"]}))
+    (wiki / "receipt.log").write_text("".join(json.dumps(row) + "\n" for row in events), encoding="ascii")
+    json_file(runtime / D["JOURNAL"], {"identity": {"scope": "full", "component": "wiki-index-capacity"},
+              "entries": [{"id": name, "kind": "oci", "stopped": True}
+                          for name in ("qdrant", D["WIKI_E5_ROLE"], "wiki-indexer", "wiki-indexer")]})
+    for role in PIPE["CONTROLS"]:
+        rel = pins[role]["source"]
+        destination = operator / rel
+        destination.parent.mkdir(mode=0o700, exist_ok=True)
+        (source / rel).rename(destination)
+    for key, value in (("LAYOUT", LAYOUT), ("PREP", P), ("STAGE", STAGE)):
+        monkeypatch.setitem(PIPE["build"].__globals__, key, value)
+    return (source, stage, wiki, operator, work, {"basic": 300, "full": 600}), repaired, pins
+
+
+def test_one_command_builds_unsigned_media_and_keeps_each_receipt(pipeline_intake):
+    args, repaired, _ = pipeline_intake
+    source, stage, _, _, work, _ = args
+
+    def repair(intake, parent, repair_parent, evidence, work_lock):
+        assert intake == stage and parent == source / "payload/original-n8n.tar"
+        assert repair_parent.parent == evidence == work
+        with pytest.raises(PIPE["Busy"]), PIPE["shared_lock"](stage):
+            pytest.fail("the shared lock was released before the repair")
+        return repaired
+
+    result = PIPE["build"](*args, repair=repair, check_host=lambda: None)
+    assert result["result"] == "unsigned_ready_for_review"
+    assert result["verified_inputs"] == 70 and not result["signed"] and not result["installed"]
+    assert (work / "review" / I["MANIFEST"]).is_file()
+    assert not (work / "media" / I["SIGNATURE"]).exists()
+    for name in ("wiki-completion.json", "n8n-receipts.json", "prepared/handoff.json",
+                 "staging-receipt.json", "build-receipt.json"):
+        assert (work / name).is_file()
+    with PIPE["shared_lock"](stage):
+        pass
+
+
+def test_busy_amd_does_not_touch_work_or_run_preflight(pipeline_intake):
+    args, _, _ = pipeline_intake
+    with (args[1] / PIPE["LOCK"]).open("rb") as running:
+        fcntl.flock(running.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        with pytest.raises(PIPE["Busy"], match="shared run lock is busy"):
+            PIPE["build"](*args, repair=lambda *_: pytest.fail("ran repair"),
+                          check_host=lambda: pytest.fail("ran preflight"))
+    assert not list(args[4].iterdir())
+
+
+@pytest.mark.parametrize(("damage", "phase", "error", "reason"), [
+    ("wiki", "wiki_completion", ValueError, "final RU/ZH Wiki completion receipt"),
+    ("repair_exit", "n8n_pair", CalledProcessError, "non-zero exit status"),
+    ("pair_receipt", "n8n_pair", ValueError, "n8n pair receipt differs: result"),
+    ("sha", "readback", ValueError, "wiki-zh: sha256_mismatch"),
+])
+def test_one_command_preserves_first_refusal_without_assembling(pipeline_intake, damage, phase, error, reason):
+    args, repaired, pins = pipeline_intake
+    if damage == "wiki":
+        (args[2] / "receipt.log").write_text("{}\n", encoding="ascii")
+    elif damage == "pair_receipt":
+        path = repaired / "pair-receipt.json"
+        json_file(path, json.loads(path.read_bytes()) | {"result": "fail"})
+    elif damage == "sha":
+        path = args[0] / pins["wiki-zh"]["source"]
+        path.write_bytes(b"X" + path.read_bytes()[1:])
+
+    def repair(*_):
+        assert damage != "wiki", "repair started before Wiki completed"
+        if damage == "repair_exit":
+            raise CalledProcessError(2, "mock n8n pair")
+        return repaired
+
+    with pytest.raises(error, match=reason):
+        PIPE["build"](*args, repair=repair, check_host=lambda: None)
+    work = args[4]
+    refusal = json.loads((work / "first-refusal.json").read_bytes())
+    assert refusal["phase"] == phase and reason in refusal["first_failure"]
+    assert not (work / "build-receipt.json").exists()
+    assert not (work / "media").exists()
+    if phase == "n8n_pair":
+        assert not (args[0] / PIPE["CONTROL_DIR"] / "full-module-registry.json").exists()
 
 
 def test_assemble_both_profiles_into_unsigned_manifest(staged_intake):

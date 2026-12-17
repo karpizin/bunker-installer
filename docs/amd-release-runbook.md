@@ -105,6 +105,38 @@ service qualification checks are unchanged.
 
 ## 3. Assemble, seal and independently verify
 
+For the complete RC19 AMD build after Wiki, use
+`build-rc19-amd64-after-wiki.py` as the non-root producer user inside the
+same reviewed loopback-only namespace launcher as the n8n repair. Run it
+only after checking the actual owner, processes and component ports.
+`INTAKE` is the owned directory containing the existing
+`.wiki-full-peak.lock`, the retained unsigned `media/` and its
+`amd-rc19-input-readback-parity.json`. `WIKI_RUN` is the exact diagnostic
+directory inside it, `OPERATOR` is the separately hash-verified private
+snapshot (four TSVs and the three Full controls), and `WORK` is a new,
+empty mode-0700 directory under the producer's home, separate from both.
+
+```sh
+python3 -B build-rc19-amd64-after-wiki.py --intake "$INTAKE" --wiki-run "$WIKI_RUN" \
+  --operator-dir "$OPERATOR" --work "$WORK" \
+  --basic-timeout-seconds "$BASIC_TIMEOUT_SECONDS" --full-timeout-seconds "$FULL_TIMEOUT_SECONDS"
+```
+
+The command takes the Wiki lock itself; do not wrap it in a second
+`flock`. Exit 75 means the stand is still busy. It requires the complete
+RU/ZH checkpoints, matching filtered counts and stopped owned journal,
+then builds and checks the bridge in the isolated runtime, copies only
+the three pinned controls (no overwrite), and verifies all 70 inputs.
+It stages the new medium in `$WORK/media` and assembles the unsigned
+manifest in `$WORK/review`. `$WORK/build-receipt.json` is written last;
+the Wiki, pair, readback and staging receipts remain beside it. On a
+failed attempt keep the original logs and any `first-refusal.json` and
+partial files. Do not retry until the cause changes and do not sign any
+outputs of a nonzero exit. There is no signing or installation step in
+this command.
+
+The same build steps can be run separately when diagnosing a refusal:
+
 After the RC19 n8n repair and pair check pass, run the preparation command
 on the producer with the input root used for the binding (the producer's
 home), the private operator directory containing the four baseline TSVs
