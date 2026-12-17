@@ -85,6 +85,7 @@ FULL = BASIC | {
     "wiki-multilingual",
 }
 ID = re.compile(r"[a-z0-9][a-z0-9-]{0,62}")
+BASIC_RUN_ID = re.compile(r"amd-rc19-[a-z0-9][a-z0-9-]{0,40}")
 DIGEST = re.compile(r"sha256:[0-9a-f]{64}")
 ENV_KEY = re.compile(r"[A-Z_][A-Z0-9_]{0,127}")
 NATIVE_ENV = re.compile(r"(?:BUNKER_|LLM_|NEXT_|KIWIX_|QDRANT_|WHISPER_|PIPER_|EMBEDDING_|DEFAULT_|CHANNELS_)[A-Z0-9_]+|PORT|HOSTNAME|NODE_ENV")
@@ -1140,9 +1141,54 @@ class OpenClawStatusHandler(BaseHTTPRequestHandler):
         pass
 
 
+def owned_state_dir(path):
+    require(path.resolve(strict=True) == path and path.is_dir()
+            and path.stat().st_uid == os.geteuid() and stat.S_IMODE(path.stat().st_mode) == 0o700,
+            "expected owned and private Basic state")
+    return path
+
+
+def basic_resume_state(runtime, identity, journal):
+    origin = journal.get("state_run_id")
+    previous = journal.get("resumed_from")
+    require(identity["scope"] == "basic" and isinstance(origin, str) and BASIC_RUN_ID.fullmatch(origin)
+            and isinstance(previous, str) and BASIC_RUN_ID.fullmatch(previous)
+            and runtime.name not in {origin, previous}, "invalid Basic resume generation")
+    for name in {origin, previous}:
+        root = owned_state_dir(runtime.parent / name)
+        require(not any((root / path).is_symlink() for path in ("activation.json", JOURNAL)),
+                "Basic resume predecessor has a symlinked receipt")
+        activation = read_json(root / "activation.json")
+        require(activation.get("identity") == identity | {"run_id": name}
+                and activation.get("phase") == "stopped" and activation.get("first_failure") is None
+                and activation.get("state_run_id", name) == origin,
+                "Basic resume predecessor does not identify this stopped installation")
+        stopped = read_json(root / JOURNAL)
+        entries = stopped.get("entries")
+        require(stopped.get("identity") == activation["identity"] and type(entries) is list
+                and len(entries) == len(BASIC) and {entry["id"] for entry in entries} == BASIC
+                and all(entry.get("stopped") is True for entry in entries),
+                "Basic resume predecessor has unverified stopped services")
+    claim_path = runtime.parent / previous / "resume-child.json"
+    require(not claim_path.is_symlink(), "Basic state reservation is a symlink")
+    claim = read_json(claim_path)
+    require(claim == {"identity": identity}, "Basic state is not reserved for this generation")
+    state = owned_state_dir(runtime.parent / origin / "state")
+    gateway = owned_state_dir(state / "gateway")
+    owned_state_dir(state / "qdrant" / "storage")
+    for name in ("auth-db", "channels-db"):
+        db = gateway / name
+        require(db.is_file() and not db.is_symlink() and db.stat().st_uid == os.geteuid()
+                and stat.S_IMODE(db.stat().st_mode) == 0o600 and db.stat().st_size > 0,
+                f"Basic resume requires the original Gateway {name}")
+    return state
+
+
 class Driver:
-    def __init__(self, runtime, prepared, manifest, identity, netns):
+    def __init__(self, runtime, prepared, manifest, identity, netns, *, resume_state=None):
         self.root, self.prepared, self.manifest, self.netns = runtime, prepared, manifest, netns
+        self.state_root = resume_state if resume_state is not None else runtime / "state"
+        self.resuming = resume_state is not None
         self.state = {"identity": identity, "namespace": netns, "token": secrets.token_hex(16), "entries": []}
         self.env = {"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "LC_ALL": "C.UTF-8", "HOME": str(runtime / "home"),
                     "XDG_RUNTIME_DIR": str(runtime / "xdg-run"), "XDG_CONFIG_HOME": str(runtime / "xdg-config"),
@@ -1220,7 +1266,10 @@ class Driver:
             return str(row["port"])
         if kind == "listen":
             return f"127.0.0.1:{row['port']}"
-        return str(self.root / "state" / row["id"] / key)
+        target = self.state_root / row["id"] / key
+        if self.resuming:
+            require(not target.is_symlink(), "resumed Basic state path is a symlink")
+        return str(target)
 
     def prepare(self, rows):
         require(not (self.root / JOURNAL).exists(), "driver journal already exists")
@@ -1241,10 +1290,16 @@ class Driver:
         for key in ("HOME", "XDG_RUNTIME_DIR", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "TMPDIR"):
             if not (full and key == "XDG_RUNTIME_DIR"):
                 Path(self.env[key]).mkdir(mode=0o700)
-        for directory in ("logs", "native", "state"):
+        for directory in ("logs", "native"):
             (self.root / directory).mkdir(mode=0o700)
+        if not self.resuming:
+            self.state_root.mkdir(mode=0o700)
         for row in rows:
-            (self.root / "state" / row["id"]).mkdir(mode=0o700)
+            folder = self.state_root / row["id"]
+            if self.resuming:
+                owned_state_dir(folder)
+            else:
+                folder.mkdir(mode=0o700)
         if self.state["identity"]["scope"] == "full":
             self.prepare_module_registry({row["id"]: row["port"] for row in rows})
             self.prepare_openclaw_store()
@@ -1670,8 +1725,11 @@ class Driver:
             kind, key = mount["source"].split(":", 1)
             if kind == "state":
                 owner = PROTOCOLIST_API if row["id"] == PROTOCOLIST_WORKER else row["id"]
-                source = self.root / "state" / owner / key
-                source.mkdir(mode=0o700, exist_ok=True)
+                source = self.state_root / owner / key
+                if self.resuming:
+                    owned_state_dir(source)
+                else:
+                    source.mkdir(mode=0o700, exist_ok=True)
                 mode = "rw"
                 if row["id"] in {MEDIA_LIBRARY, OPENCLAW}:
                     require(source.resolve(strict=True) == source and source.is_dir()
@@ -1733,7 +1791,7 @@ class Driver:
         finally:
             connection.close()
 
-    def restore_english_wiki(self, row, alive):
+    def restore_english_wiki(self, row, alive, *, restore=True):
         end = min(self.deadline, time.monotonic() + 60)
         while True:
             require(alive() and time.monotonic() < end, "owned Qdrant startup did not complete")
@@ -1742,13 +1800,17 @@ class Driver:
                 break
             except (OSError, http.client.HTTPException):
                 time.sleep(0.25)
-        require(collections == {"collections": []}, "refusing to restore into nonempty Qdrant storage")
         self.qdrant_query(row, "GET", "/collections", status=401, authenticated=False)
         base = "/collections/" + WIKI_EN_COLLECTION
-        restored = self.qdrant_query(row, "PUT", base + "/snapshots/recover?wait=true",
-                                     data={"location": "file:///mnt/index.snapshot", "priority": "snapshot",
-                                           "checksum": WIKI_EN_SNAPSHOT_SHA}, timeout=300)
-        require(restored is True, "Qdrant did not acknowledge the signed English snapshot")
+        if restore:
+            require(collections == {"collections": []}, "refusing to restore into nonempty Qdrant storage")
+            restored = self.qdrant_query(row, "PUT", base + "/snapshots/recover?wait=true",
+                                         data={"location": "file:///mnt/index.snapshot", "priority": "snapshot",
+                                               "checksum": WIKI_EN_SNAPSHOT_SHA}, timeout=300)
+            require(restored is True, "Qdrant did not acknowledge the signed English snapshot")
+        else:
+            require([item["name"] for item in collections["collections"]] == [WIKI_EN_COLLECTION],
+                    "resumed Basic does not have the original English Wiki collection")
         end = min(self.deadline, time.monotonic() + 180)
         while True:
             require(alive() and time.monotonic() < end, "restored Qdrant collection did not become ready")
@@ -2139,7 +2201,7 @@ class Driver:
                 else:
                     checks[name] = self.container(row, entry, args, env, log)
             if name == "qdrant":
-                proof = self.restore_english_wiki(row, checks[name])
+                proof = self.restore_english_wiki(row, checks[name], restore=not self.resuming)
                 with (self.root / "logs/qdrant-english-restore.json").open("x", encoding="utf-8") as log:
                     json.dump(proof, log, sort_keys=True)
             elif background_wiki:
@@ -2226,7 +2288,7 @@ class Driver:
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=("start", "stop", "wiki-supervise", "mediaman-supervise", "openclaw-supervise"))
+    parser.add_argument("action", choices=("start", "resume", "stop", "wiki-supervise", "mediaman-supervise", "openclaw-supervise"))
     for key in ("prepared", "runtime", "run-id", "scope", "model", "manifest-sha256"):
         parser.add_argument("--" + key, required=True)
     args = parser.parse_args()
@@ -2240,14 +2302,15 @@ def main():
                 and runtime.stat().st_uid == os.geteuid() and stat.S_IMODE(runtime.stat().st_mode) == 0o700,
                 "expected an owned runtime directory")
         journal = read_json(runtime / "activation.json")
-        phases = {"start": {"starting"}, "stop": {"stopping"}, "wiki-supervise": {"starting", "active"},
+        phases = {"start": {"starting"}, "resume": {"resuming"}, "stop": {"stopping"}, "wiki-supervise": {"starting", "active"},
                   "mediaman-supervise": {"starting", "active"}, "openclaw-supervise": {"starting", "active"}}
         require(journal["identity"] == identity and journal["phase"] in phases[args.action],
                 "activation coordinator identity does not match")
         manifest = read_json(prepared / MANIFEST, digest=args.manifest_sha256)
         plan = read_json(prepared / PLAN, digest=manifest["assets"]["amd-service-plan"]["sha256"])
         rows = validate_plan(plan, manifest, args.scope, args.model)
-        driver = Driver(runtime, prepared, manifest, identity, netns)
+        resume_state = basic_resume_state(runtime, identity, journal) if args.action == "resume" else None
+        driver = Driver(runtime, prepared, manifest, identity, netns, resume_state=resume_state)
         if args.action == "wiki-supervise":
             driver.supervise_wiki(rows)
             return
@@ -2257,11 +2320,11 @@ def main():
         if args.action == "openclaw-supervise":
             driver.supervise_openclaw(rows)
             return
-        healthy = driver.start(rows) if args.action == "start" else []
+        healthy = driver.start(rows) if args.action != "stop" else []
         if args.action == "stop":
             driver.stop(rows)
         print(json.dumps({"schema": PROTOCOL, "identity": identity, "healthy_services": healthy,
-                          "result": "ready" if args.action == "start" else "stopped"}))
+                          "result": "stopped" if args.action == "stop" else "ready"}))
     except (OSError, ValueError, KeyError, TypeError, RuntimeError, subprocess.SubprocessError, tarfile.TarError) as err:
         parser.exit(2, f"AMD service driver refused: {err}\n")
 

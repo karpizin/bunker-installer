@@ -195,6 +195,7 @@ class TestActivateAMDRC19(unittest.TestCase):
     def activate_fixture(self, scope="basic"):
         f = self.fixture
         driver = b"""import argparse, json, os
+from pathlib import Path
 p = argparse.ArgumentParser()
 p.add_argument('action')
 for key in ('prepared', 'runtime', 'run-id', 'scope', 'model', 'manifest-sha256'):
@@ -204,9 +205,16 @@ assert 'BUNKER_FIXTURE_SECRET' not in os.environ
 identity = {'release': 'v1.2.0-rc19', 'prepared': a.prepared, 'run_id': a.run_id, 'scope': a.scope,
             'model': a.model, 'manifest_sha256': a.manifest_sha256}
 services = ['gateway', 'console', 'vulkan', 'kiwix', 'qdrant', 'embeddings', 'wiki-indexer', 'whisper', 'piper']
+runtime = Path(a.runtime)
+if a.action == 'start':
+    (runtime / 'state').mkdir(mode=0o700)
+elif a.action == 'resume':
+    journal = json.loads((runtime / 'activation.json').read_text())
+    assert (runtime.parent / journal['state_run_id'] / 'state' / 'chat').read_bytes() == b'fixture chat'
+    assert not (runtime / 'state').exists()
 print(json.dumps({'schema': 'bunker.amd395-activation-driver/v1', 'identity': identity,
-                  'result': 'ready' if a.action == 'start' else 'stopped',
-                  'healthy_services': services if a.action == 'start' else []}))
+                  'result': 'stopped' if a.action == 'stop' else 'ready',
+                  'healthy_services': [] if a.action == 'stop' else services}))
 """
         (f.media / INSTALL.DRIVER_PATH).write_bytes(driver)
         plan = b"{}"
@@ -237,10 +245,10 @@ print(json.dumps({'schema': 'bunker.amd395-activation-driver/v1', 'identity': id
         with patch.object(INSTALL, "check_host"):
             f.run_kit(scope=scope, action="prepare", state=f.state)
 
-    def control(self, action, scope="basic", run_id=None, model=MODEL):
+    def control(self, action, scope="basic", run_id=None, model=MODEL, resume_from=None):
         f = self.fixture
         return ACTIVATION["control"](action, f.state, self.runtime, run_id or self.id, f.sha, scope, model,
-                                     key_fingerprint=f.test_fingerprint)
+                                     key_fingerprint=f.test_fingerprint, resume_from=resume_from)
 
     def test_unsigned_v2_builder_refuses_test_driver_and_invalid_stock_plan(self):
         self.activate_fixture()
@@ -344,6 +352,43 @@ print(json.dumps({'schema': 'bunker.amd395-activation-driver/v1', 'identity': id
         with self.assertRaisesRegex(ValueError, "prepared selection differs|recorded owner"):
             self.control("stop", run_id="amd-rc19-other")
         self.assertEqual(json.loads((self.runtime / ACTIVATION["SLOT"]).read_text())["run"], started["identity"])
+
+    def test_basic_resume_preserves_state_and_requires_the_latest_stopped_generation(self):
+        self.activate_fixture()
+        self.control("start")
+        original = self.runtime / self.id
+        marker = original / "state" / "chat"
+        marker.write_bytes(b"fixture chat")
+        next_id, later_id = "amd-rc19-resumed-once", "amd-rc19-resumed-twice"
+        with self.assertRaisesRegex(ValueError, "another run owns"):
+            self.control("resume", run_id=next_id, resume_from=self.id)
+        self.control("stop")
+        before = (original / "activation.json").read_bytes()
+        resumed = self.control("resume", run_id=next_id, resume_from=self.id)
+        self.assertEqual((resumed["phase"], resumed["state_run_id"], resumed["resumed_from"]),
+                         ("active", self.id, self.id))
+        self.control("stop", run_id=next_id)
+        with self.assertRaisesRegex(ValueError, "already has a successor"):
+            self.control("resume", run_id=later_id, resume_from=self.id)
+        again = self.control("resume", run_id=later_id, resume_from=next_id)
+        self.assertEqual((again["state_run_id"], again["resumed_from"]), (self.id, next_id))
+        self.assertEqual((original / "activation.json").read_bytes(), before)
+        self.assertEqual(marker.read_bytes(), b"fixture chat")
+
+    def test_basic_resume_refuses_full_and_an_unclean_predecessor(self):
+        self.activate_fixture()
+        other = "amd-rc19-resumed-basic"
+        with self.assertRaisesRegex(ValueError, "explicit stopped Basic"):
+            self.control("resume", scope="full", run_id=other, resume_from=self.id)
+        self.control("start")
+        self.control("stop")
+        journal = self.runtime / self.id / "activation.json"
+        record = json.loads(journal.read_text())
+        record["first_failure"] = "synthetic stop refusal"
+        journal.write_text(json.dumps(record))
+        with self.assertRaisesRegex(ValueError, "cleanly stopped Basic"):
+            self.control("resume", run_id=other, resume_from=self.id)
+        self.assertFalse((journal.parent / "resume-child.json").exists())
 
     def test_failed_health_preserves_first_failure_until_explicit_stop(self):
         self.activate_fixture()

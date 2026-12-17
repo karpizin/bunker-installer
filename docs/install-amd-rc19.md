@@ -448,5 +448,11 @@ slot, first failure and private logs; it does not restart automatically or
 release the slot for Full. Keep the driver, prepared state and runtime journal
 unchanged until an explicit stop/recovery can be verified. No cleanup or
 legacy service restart is performed by the coordinator.
-The current `start` requires a fresh runtime. Do not treat a new run ID as a
-resume of the stopped runtime or as proof of chat persistence.
+A normal `start` still creates fresh state. For Basic, a kit that includes
+the resume-capable signed driver can use `resume` with a fresh `--run-id`
+and `--resume-from` set to the last cleanly stopped Basic run ID. Keep the
+same `--runtime-root`, prepared path, manifest digest, and model. This
+creates new service processes and logs on the original installation state.
+The old run cannot be forked into another successor; a failed old stop or
+changed selection is refused. Full does not support this resume command.
+Verify that the original account and chat reopen before accepting B05/B06.

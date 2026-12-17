@@ -53,6 +53,72 @@ class StoppedPortTests(unittest.TestCase):
             G["free_port"].assert_called_once_with(18080)
 
 
+class BasicResumeTests(unittest.TestCase):
+    def test_driver_binds_only_the_claimed_clean_basic_state(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp).resolve()
+            old, new = root / "amd-rc19-first", root / "amd-rc19-second"
+            for path in (old, new, old / "state", old / "state/gateway", old / "state/qdrant",
+                         old / "state/qdrant/storage"):
+                path.mkdir(mode=0o700)
+            identity = {"scope": "basic", "run_id": new.name, "model": GEMMA}
+            predecessor = identity | {"run_id": old.name}
+            (old / "activation.json").write_text(json.dumps({
+                "identity": predecessor, "phase": "stopped", "first_failure": None,
+            }))
+            claim = old / "resume-child.json"
+            claim.write_text(json.dumps({"identity": identity}))
+            journal = {"resumed_from": old.name, "state_run_id": old.name}
+            entries = [{"id": role, "stopped": True} for role in sorted(D["BASIC"])]
+            self.write_driver_state(old, predecessor, entries)
+            for name in ("auth-db", "channels-db"):
+                with self.assertRaisesRegex(ValueError, f"original Gateway {name}"):
+                    D["basic_resume_state"](new, identity, journal)
+                db = old / "state/gateway" / name
+                db.write_bytes(b"fixture database")
+                db.chmod(0o600)
+            state = D["basic_resume_state"](new, identity, journal)
+            self.assertEqual(state, old / "state")
+            driver = D["Driver"](new, root, {"activation": {"profiles": {"basic": {"timeout_seconds": 30}}}},
+                                 identity, (1, 2), resume_state=state)
+            self.assertEqual(driver.expand("@state:channels-db", {"id": "gateway"}, {}),
+                             str(state / "gateway" / "channels-db"))
+            entries[0]["stopped"] = False
+            self.write_driver_state(old, predecessor, entries)
+            with self.assertRaisesRegex(ValueError, "unverified stopped services"):
+                D["basic_resume_state"](new, identity, journal)
+            entries[0]["stopped"] = True
+            self.write_driver_state(old, predecessor, entries)
+            claim.write_text(json.dumps({"identity": identity | {"run_id": "amd-rc19-other"}}))
+            with self.assertRaisesRegex(ValueError, "not reserved"):
+                D["basic_resume_state"](new, identity, journal)
+
+    @staticmethod
+    def write_driver_state(root, identity, entries):
+        (root / D["JOURNAL"]).write_text(json.dumps({"identity": identity, "entries": entries}))
+
+    def test_resumed_wiki_is_verified_without_restoring_over_it(self):
+        identity = {"scope": "basic", "model": GEMMA}
+        root = Path("/fixture")
+        driver = D["Driver"](root, root, {"activation": {"profiles": {"basic": {"timeout_seconds": 30}}}},
+                             identity, (1, 2), resume_state=root / "origin")
+        driver.qdrant_query = Mock(side_effect=[
+            {"collections": [{"name": D["WIKI_EN_COLLECTION"]}]},
+            None,
+            {"status": "green", "optimizer_status": "ok",
+             "config": {"params": {"vectors": {"size": 384, "datatype": "float16", "distance": "Cosine"}}}},
+            {"count": D["WIKI_EN_POINTS"]},
+            {"count": D["WIKI_EN_POINTS"]},
+            None,
+        ])
+        proof = driver.restore_english_wiki({"id": "qdrant"}, lambda: True, restore=False)
+        self.assertEqual(proof["exact_points"], D["WIKI_EN_POINTS"])
+        self.assertFalse(any(call.args[1] == "PUT" for call in driver.qdrant_query.call_args_list))
+        driver.qdrant_query = Mock(side_effect=[{"collections": []}, None])
+        with self.assertRaisesRegex(ValueError, "original English Wiki collection"):
+            driver.restore_english_wiki({"id": "qdrant"}, lambda: True, restore=False)
+
+
 def fixture():
     plan = {"schema": D["PLAN_SCHEMA"], "profiles": {}}
     manifest = {"profiles": {}, "activation": {"profiles": {}}, "models": {"gemma": ["gemma-file"]}}

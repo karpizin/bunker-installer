@@ -130,18 +130,36 @@ def probe(policy):
 
 
 def check_reply(reply, identity, action):
-    expect = "ready" if action == "start" else "stopped"
+    expect = "stopped" if action == "stop" else "ready"
     require(type(reply) is dict and set(reply) == {"schema", "identity", "result", "healthy_services"}
             and reply["schema"] == I["DRIVER_PROTOCOL"] and reply["identity"] == identity and reply["result"] == expect,
             f"signed driver did not prove the same {expect} run")
-    services = BASE_SERVICES | (FULL_SERVICES if identity["scope"] == "full" else set()) if action == "start" else set()
+    services = BASE_SERVICES | (FULL_SERVICES if identity["scope"] == "full" else set()) if action != "stop" else set()
     reported = reply["healthy_services"]
     require(type(reported) is list and all(type(name) is str for name in reported)
             and set(reported) == services and len(reported) == len(services), "driver reported wrong service coverage")
 
 
-def control(action, state, root, run_id, reviewed_sha, scope, model, *, key_fingerprint=I["PRODUCT_KEY"]):
-    require(action in {"start", "stop"} and RUN_ID.fullmatch(run_id), "expected a dedicated AMD RC19 run ID")
+def resume_source(root, identity, previous):
+    source = private_dir(root / previous)
+    record = read_record(source, "activation.json")
+    require(record.get("identity") == identity | {"run_id": previous}
+            and record.get("phase") == "stopped" and record.get("first_failure") is None,
+            "resume requires a cleanly stopped Basic with the same installation, model and manifest")
+    require(not os.path.lexists(source / "resume-child.json"), "the previous Basic generation already has a successor")
+    origin = record.get("state_run_id", previous)
+    require(isinstance(origin, str) and RUN_ID.fullmatch(origin), "invalid Basic state generation")
+    private_dir(private_dir(root / origin) / "state")
+    return source, origin
+
+
+def control(action, state, root, run_id, reviewed_sha, scope, model, *,
+            key_fingerprint=I["PRODUCT_KEY"], resume_from=None):
+    require(action in {"start", "resume", "stop"} and RUN_ID.fullmatch(run_id), "expected a dedicated AMD RC19 run ID")
+    require((resume_from is None and action != "resume") or (
+        action == "resume" and scope == "basic" and isinstance(resume_from, str)
+        and RUN_ID.fullmatch(resume_from) and resume_from != run_id
+    ), "resume requires an explicit stopped Basic run and a new run ID")
     I["check_host"]()
     state, root = private_dir(state), private_dir(root)
     require(not state.is_relative_to(root) and not root.is_relative_to(state)
@@ -161,11 +179,15 @@ def control(action, state, root, run_id, reviewed_sha, scope, model, *, key_fing
         policy = manifest["activation"]["profiles"][scope]
         driver = manifest["assets"][I["DRIVER_ROLE"]]
         run_dir = root / run_id
-        if action == "start":
+        if action != "stop":
             require(active is None, "another run owns this runtime root; stop or recover it first")
             assert_ports_free(policy)
+            source, origin = resume_source(root, identity, resume_from) if action == "resume" else (None, None)
             create_run_directory(run_dir, scope)
-            journal = {"identity": identity, "phase": "starting", "first_failure": None}
+            journal = {"identity": identity, "phase": "resuming" if source else "starting", "first_failure": None}
+            if source:
+                journal.update(resumed_from=resume_from, state_run_id=origin)
+                write_record(source, "resume-child.json", {"identity": identity})
             write_record(run_dir, "activation.json", journal)
             write_record(root, SLOT, {"run": identity})
         else:
@@ -179,7 +201,7 @@ def control(action, state, root, run_id, reviewed_sha, scope, model, *, key_fing
         try:
             reply = invoke(action, state, run_dir, driver, identity, policy["timeout_seconds"])
             check_reply(reply, identity, action)
-            if action == "start":
+            if action != "stop":
                 probe(policy)
             else:
                 assert_ports_free(policy)
@@ -193,7 +215,7 @@ def control(action, state, root, run_id, reviewed_sha, scope, model, *, key_fing
                                    f"could not write recovery receipt: {write_error}") from err
             raise RuntimeError(f"AMD {action} not confirmed; see {run_dir / 'activation.json'}") from err
 
-        journal["phase"] = "active" if action == "start" else "stopped"
+        journal["phase"] = "active" if action != "stop" else "stopped"
         write_record(run_dir, "activation.json", journal)
         if action == "stop":
             write_record(root, SLOT, {"run": None})
@@ -202,17 +224,18 @@ def control(action, state, root, run_id, reviewed_sha, scope, model, *, key_fing
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=("start", "stop"))
+    parser.add_argument("action", choices=("start", "resume", "stop"))
     parser.add_argument("--prepared", required=True, type=Path)
     parser.add_argument("--runtime-root", required=True, type=Path)
     parser.add_argument("--run-id", required=True)
     parser.add_argument("--manifest-sha256", required=True)
     parser.add_argument("--scope", required=True, choices=("basic", "full"))
     parser.add_argument("--model", required=True, choices=sorted(I["MODELS"]))
+    parser.add_argument("--resume-from")
     args = parser.parse_args()
     try:
         print(json.dumps(control(args.action, args.prepared, args.runtime_root, args.run_id,
-                                 args.manifest_sha256, args.scope, args.model), sort_keys=True))
+                                 args.manifest_sha256, args.scope, args.model, resume_from=args.resume_from), sort_keys=True))
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as err:
         parser.exit(2, f"AMD RC19 activation refused: {err}\n")
 
