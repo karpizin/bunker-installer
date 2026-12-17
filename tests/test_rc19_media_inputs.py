@@ -449,6 +449,33 @@ def test_qualified_successor_only_stages_after_verified_openclaw(intake, fixture
         for role, pin in (original | {BRIDGE: bridge}).items():
             assert (work / "media" / manifest["assets"][role]["path"]).samefile(home / pin["source"])
         assert not (work / "media" / I["SIGNATURE"]).exists()
+        prior = home / "prior-readback"
+        prior.mkdir(mode=0o700)
+        (prior / "review").mkdir(mode=0o700)
+        old_plan = json.loads((prepared / "amd395-rc19-services.json").read_bytes())
+        old_row, = (r for r in old_plan["profiles"]["full"] if r["id"] == D["MEDIA_LIBRARY"])
+        old_row["image"] = "sha256:" + "a" * 64
+        old_plan_path = prior / "media" / I["PLAN_PATH"]
+        old_plan_path.parent.mkdir(mode=0o700, parents=True)
+        json_file(old_plan_path, old_plan)
+        old_manifest = json.loads(json.dumps(manifest))
+        old_manifest["assets"][I["PLAN_ROLE"]].update(sha256=sha(old_plan_path.read_bytes()),
+                                                     size_bytes=old_plan_path.stat().st_size)
+        old_manifest["assets"][D["MEDIA_LIBRARY"]]["sha256"] = "e" * 64
+        old_manifest["assets"][I["DRIVER_ROLE"]]["sha256"] = "f" * 64
+        old_path = prior / "review" / I["MANIFEST"]
+        json_file(old_path, old_manifest)
+        V = runpy.run_path(str(ROOT / "verify-rc19-amd64-qualified-successor.py"))
+        for key, value in (("PIPE", PIPE), ("P", P), ("I", I), ("D", D), ("S", S)):
+            monkeypatch.setitem(V["verify"].__globals__, key, value)
+        for key, value in (("BASE_MANIFEST", sha(old_path.read_bytes())), ("HANDOFF", handoff),
+                           ("PLAN", plan), ("DRIVER", driver), ("REGISTRY", sha(registry_path.read_bytes()))):
+            monkeypatch.setitem(S, key, value)
+        proof = V["verify"](home, lock_root, prior, prepared, work, result["manifest_sha256"],
+                            sha((component / "component-receipt.json").read_bytes()))
+        assert proof["result"] == "verified_unsigned_successor"
+        assert proof["verified_hardlinks"] == 70 and proof["verified_assets"] == 72
+
 
 
 def test_refuse_payload_replaced_after_staging(staged_intake):
