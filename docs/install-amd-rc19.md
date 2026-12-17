@@ -116,6 +116,16 @@ includes the following:
   Complete and review the missing rows before sealing. A missing file, failed
   SHA-256 or different service image config digest blocks the v2 builder.
 - `activation.protocol` set to `bunker.amd395-activation-driver/v1`.
+
+For the reviewed Media Library successor only, use
+`build-rc19-amd64-qualified-successor.py` with the verified successor handoff,
+the reviewed OpenClaw component receipt SHA-256 and stopped journal, the
+verified AMD registry readback, and a fresh private output directory on the
+producer volume. A failed import receipt, including ENOSPC, cannot authorize
+staging. The command keeps the shared run lock, uses hardlinks for all 70
+payloads, and writes a new unsigned manifest. It does not modify A07n, sign,
+install, or execute the candidate. Verify the resulting media independently
+before considering a separate signing operation.
 - `activation.profiles.basic` and `.full` each containing `gateway_port`,
   `console_port` (distinct loopback ports), and `timeout_seconds` (1 to 7200).
   The service rows still specify their own reviewed archive expansion
