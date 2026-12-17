@@ -13,6 +13,7 @@ import runpy
 HERE = Path(__file__).resolve().parent
 PIPE = runpy.run_path(str(HERE / "build-rc19-amd64-after-wiki.py"))
 PACK = runpy.run_path(str(HERE / "repair-rc19-protocolist-carrier.py"))
+SUMMARY = runpy.run_path(str(HERE / "build-rc19-protocolist-summary-carrier.py"))
 P, D, I = (PIPE[key] for key in ("PREP", "D", "I"))
 require = D["require"]
 
@@ -27,6 +28,7 @@ def qualified_repair(receipt):
         "module-protocolist_ready": True, "protocolist-worker_ready": True, "gateway_started": True,
         "gemma_inference": True, "selected_model_config_only": D["OPENCLAW_MODEL"],
         "carrier_sha256": D["PROTOCOLIST_CARRIER_SHA"], "carrier_config": D["PROTOCOLIST_IMAGE"],
+        "carrier_source": SUMMARY["SOURCE"], "requested_output_language": "en",
         "worker_observed_input_budget": 16_384, "output_tokens": 4_096, "deadline_attached_to_report": True,
         "grant_mount_worker_only": True, "models_read_only": True,
     }, "qualified Protocolist component")
@@ -51,12 +53,13 @@ def reassemble(home, intake, prior, repair, component, work, handoff_sha):
             qualified_repair(PIPE["decode"](component_raw))
             repair_raw = P["control"](repair, "repair-receipt.json")
             repaired = PIPE["decode"](repair_raw)
-            archive = repair / "protocolist-rc19-linux-amd64-repaired.tar"
+            archive = repair / "protocolist-rc19-linux-amd64-summary.tar"
             P["verify_fields"](repaired, {
                 "archive": str(archive), "sha256": D["PROTOCOLIST_CARRIER_SHA"], "oci_config_digest": D["PROTOCOLIST_IMAGE"],
-                "source_revision": PACK["REVISION"], "parent_sha256": PACK["PARENT_SHA"],
-                "parent_config": "sha256:" + PACK["PARENT_CONFIG"], "user": "protocolist", "executed_image": False,
-            }, "permissions-only archive")
+                "source_revision": SUMMARY["SOURCE"], "source_export_sha256": SUMMARY["SOURCE_SHA"],
+                "parent_sha256": SUMMARY["PARENT_SHA"], "parent_config": "sha256:" + SUMMARY["PARENT_CONFIG"],
+                "user": "protocolist", "executed_image": False,
+            }, "reviewed summary archive")
             phase = "readback"
             prior_prepared = P["private_dir"](prior / "prepared")
             handoff_raw = P["control"](prior_prepared, "handoff.json")

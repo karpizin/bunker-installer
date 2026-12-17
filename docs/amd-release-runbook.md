@@ -158,9 +158,13 @@ For the RC19 Protocolist source permissions refusal, keep the original
 archive and use `repair-rc19-protocolist-carrier.py` to append the
 permissions-only layer. The repair never starts the image, preserves the
 runtime user and parent layers, and grants group 999 access only to the
-two affected source packages. Verify the repaired API and worker as UID
+two affected source packages. Layer in the reviewed language and deadline
+backport with `build-rc19-protocolist-summary-carrier.py`; that tool checks
+the exact source export, original file bytes, and per-file permissions
+before adding the three source files. Verify the repaired API and worker as UID
 999 in isolation with the pinned recording, a real Gemma 4 E4B summary,
-the 16,384/4,096 budgets, and an owned stop. Only then run
+explicit English, the report deadline, the 16,384/4,096 budgets, and an
+owned stop. Only then run
 `reassemble-rc19-amd64-protocolist.py` with that run's receipt, the
 reviewed prior handoff digest, and a fresh work directory on the same
 filesystem. The rebuild permits only the Protocolist carrier and its two

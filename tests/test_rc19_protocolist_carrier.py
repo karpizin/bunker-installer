@@ -44,13 +44,15 @@ def test_overlay_does_not_skip_missing_component_entry():
 
 
 @pytest.mark.parametrize("bad", [None, "gemma_inference", "deadline_attached_to_report", "owned_stop_verified",
-                                 "component_only", "worker_observed_input_budget", "output_tokens"])
+                                 "component_only", "worker_observed_input_budget", "output_tokens",
+                                 "carrier_source", "requested_output_language"])
 def test_reassembly_demands_real_gemma_qualification(bad):
     driver = B["D"]
     receipt = {"result": "pass", "owned_stop_verified": True, "component_only": True, "installed": False,
                "module-protocolist_ready": True, "protocolist-worker_ready": True, "gateway_started": True,
                "gemma_inference": True, "selected_model_config_only": driver["OPENCLAW_MODEL"],
                "carrier_sha256": driver["PROTOCOLIST_CARRIER_SHA"], "carrier_config": driver["PROTOCOLIST_IMAGE"],
+               "carrier_source": B["SUMMARY"]["SOURCE"], "requested_output_language": "en",
                "worker_observed_input_budget": 16_384, "output_tokens": 4_096, "deadline_attached_to_report": True,
                "grant_mount_worker_only": True, "models_read_only": True, "gateway_worker_calls": 1,
                "summary_sha256": "a" * 64}
