@@ -38,8 +38,8 @@ class TestPayloadStaging(unittest.TestCase):
         fake_stock.start()
         self.addCleanup(fake_stock.stop)
 
-    def stage(self, previous=None):
-        return S["stage"](self.source, self.media, self.pins, self.readback, previous)
+    def stage(self, previous=None, **options):
+        return S["stage"](self.source, self.media, self.pins, self.readback, previous, **options)
 
     def test_exact_payload_and_no_trust_controls(self):
         with patch("builtins.print"):
@@ -57,6 +57,41 @@ class TestPayloadStaging(unittest.TestCase):
         (self.source / pin["source"]).write_bytes(b"x" * pin["size_bytes"])
         with self.assertRaisesRegex(ValueError, "SHA-256 differs"):
             self.stage()
+
+    def test_hardlink_stages_same_inode_without_writing_payload_bytes(self):
+        verify = S["INSTALL"]["verify_asset"]
+        with patch.dict(S["INSTALL"], verify_asset=Mock(wraps=verify)), patch("builtins.print"):
+            result = self.stage(hardlink=True)
+            calls = S["INSTALL"]["verify_asset"].call_args_list
+        self.assertEqual(result["staging_mode"], "hardlink")
+        self.assertEqual(len(calls), len(self.pins))
+        self.assertTrue(all(call.args[0] == self.media and len(call.args) == 2 for call in calls))
+        for pin in self.pins:
+            target = self.media / result["assets"][pin["role"]]
+            self.assertTrue(target.samefile(self.source / pin["source"]))
+            self.assertFalse(target.is_symlink())
+
+    def test_hardlink_refuses_stale_digest_and_source_symlink(self):
+        pin = self.pins[0]
+        source = self.source / pin["source"]
+        source.write_bytes(b"x" * pin["size_bytes"])
+        with self.assertRaisesRegex(ValueError, "SHA-256 differs"):
+            self.stage(hardlink=True)
+        other = self.media.parent / "other"
+        other.mkdir(mode=0o700)
+        renamed = source.with_suffix(".original")
+        source.rename(renamed)
+        source.symlink_to(renamed)
+        with self.assertRaises(OSError):
+            S["stage"](self.source, other, self.pins, self.readback, hardlink=True)
+        self.assertEqual(list(other.rglob("*.bin")), [])
+
+    def test_hardlink_error_never_falls_back_to_copy(self):
+        with patch("os.link", side_effect=OSError(errno.EXDEV, "Cross-device link")):
+            with self.assertRaises(OSError) as error:
+                self.stage(hardlink=True)
+        self.assertEqual(error.exception.errno, errno.EXDEV)
+        self.assertFalse(any(path.is_file() for path in self.media.rglob("*")))
 
     def test_stages_without_consulting_available_space(self):
         with patch("shutil.disk_usage", side_effect=AssertionError("space must not gate staging")), patch("builtins.print"):

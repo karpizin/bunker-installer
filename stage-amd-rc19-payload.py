@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Copy verified RC19 inputs into private, unsigned release media."""
+"""Stage verified RC19 inputs in private, unsigned release media."""
 
 import argparse
 import json
@@ -71,11 +71,27 @@ def verified_payload(bindings, readback):
     return wanted, {role: f"payload/{role}/{PurePosixPath(pin['source']).name}" for role, pin in wanted.items()}
 
 
-def stage(source, media, bindings, readback, previous=None):
+def link_payload(source, media, relative, pin):
+    with INSTALL["regular_file"](source, pin["source"]) as stream:
+        original = os.fstat(stream.fileno())
+        require(original.st_uid == os.geteuid(), f"hardlink source has a different owner: {pin['role']}")
+        require(original.st_dev == media.stat().st_dev, f"hardlink needs the same filesystem: {pin['role']}")
+        target = media / relative
+        os.link(source / pin["source"], target, follow_symlinks=False)
+        linked = target.lstat()
+        require(stat.S_ISREG(linked.st_mode) and os.path.samestat(original, linked),
+                f"hardlink source changed during staging: {pin['role']}")
+        INSTALL["verify_asset"](media, dict(pin, path=relative))
+        require(os.path.samestat(original, target.lstat()), f"hardlink target changed during staging: {pin['role']}")
+    INSTALL["sync_directory"](target.parent)
+
+
+def stage(source, media, bindings, readback, previous=None, *, hardlink=False):
     source, media = (INSTALL["canonical_dir"](path) for path in (source, media))
     require(not source.is_relative_to(media), "input root must not be inside the media")
     require(media.stat().st_uid == os.geteuid() and stat.S_IMODE(media.stat().st_mode) == 0o700,
             "expected a private media directory")
+    require(not hardlink or previous is None, "hardlink staging requires a fresh unsigned media directory")
     wanted, layout = verified_payload(bindings, readback)
     retained = existing_payload(media, previous, wanted, layout)
     medium_bytes = sum(row["size_bytes"] for row in wanted.values())
@@ -85,13 +101,17 @@ def stage(source, media, bindings, readback, previous=None):
             continue
         target = media / layout[role]
         target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        with target.open("xb") as output:
-            INSTALL["verify_asset"](source, dict(pin, path=pin["source"]), output)
-            output.flush()
-            os.fsync(output.fileno())
+        if hardlink:
+            link_payload(source, media, layout[role], pin)
+        else:
+            with target.open("xb") as output:
+                INSTALL["verify_asset"](source, dict(pin, path=pin["source"]), output)
+                output.flush()
+                os.fsync(output.fileno())
         print(f"staged {role} {pin['size_bytes']}", flush=True)
     return {"release": INSTALL["RELEASE"], "target": INSTALL["TARGET"], "signed": False,
-            "service_plan_present": False, "assets": layout, "payload_bytes": medium_bytes}
+            "service_plan_present": False, "assets": layout, "payload_bytes": medium_bytes,
+            "staging_mode": "hardlink" if hardlink else "copy"}
 
 
 def main():
@@ -99,6 +119,7 @@ def main():
     for name in ("source", "media", "bindings", "readback", "receipt"):
         parser.add_argument("--" + name, type=Path, required=True)
     parser.add_argument("--previous-receipt", type=Path, help="Extend a retained unsigned payload, without replacing files")
+    parser.add_argument("--hardlink-payload", action="store_true", help="Link owned inputs on the same filesystem; never copy")
     args = parser.parse_args()
     try:
         require(args.receipt.is_absolute() and not os.path.lexists(args.receipt)
@@ -111,7 +132,7 @@ def main():
         if args.previous_receipt is not None:
             with args.previous_receipt.open() as stream:
                 previous = json.load(stream, object_pairs_hook=INSTALL["TRUST"]["unique"])
-        receipt = stage(args.source, args.media, bindings, readback, previous)
+        receipt = stage(args.source, args.media, bindings, readback, previous, hardlink=args.hardlink_payload)
         with args.receipt.open("x") as stream:
             json.dump(receipt, stream, indent=2)
             stream.write("\n")

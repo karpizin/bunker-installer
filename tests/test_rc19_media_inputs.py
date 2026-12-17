@@ -245,6 +245,61 @@ def test_one_command_builds_unsigned_media_and_keeps_each_receipt(pipeline_intak
         pass
 
 
+@pytest.mark.parametrize("damage", (None, "handoff", "payload"))
+def test_resume_enospc_by_hardlink_without_repair(pipeline_intake, monkeypatch, damage):
+    args, repaired, pins = pipeline_intake
+    source, _, _, _, prior, timeouts = args
+    retained_stage = STAGE["stage"]
+
+    def repair(_intake, _parent, repair_parent, _evidence, _lock):
+        fixed = repaired.rename(repair_parent / "fixed")
+        binding = fixed / "module-n8n-binding.tsv"
+        pin, = P["V"]["parse_bindings"](binding.read_text().splitlines())
+        archive = fixed / "n8n.tar"
+        binding.write_text(row_line(pin | {"source": archive.relative_to(source).as_posix()}), encoding="ascii")
+        receipt = fixed / "repair-receipt.json"
+        json_file(receipt, json.loads(receipt.read_bytes()) | {"archive": str(archive)})
+        return fixed
+
+    def no_space(*_args, **_kwargs):
+        raise OSError(errno.ENOSPC, "No space left on device")
+
+    with monkeypatch.context() as broken:
+        broken.setitem(STAGE, "stage", no_space)
+        with pytest.raises(OSError, match="No space left on device"):
+            PIPE["build"](*args, repair=repair, check_host=lambda: None)
+    assert STAGE["stage"] is retained_stage
+    handoff = prior / "prepared/handoff.json"
+    digest = sha(handoff.read_bytes())
+    refusal = (prior / "first-refusal.json").read_bytes()
+    work = source / "no-copy"
+    work.mkdir(mode=0o700)
+    if damage == "handoff":
+        digest = "f" * 64
+    if damage == "payload":
+        pin = pins["wiki-zh"]
+        (source / pin["source"]).write_bytes(b"x" * pin["size_bytes"])
+
+    def resume():
+        return PIPE["build"](*args[:4], work, timeouts, repair=lambda *_: pytest.fail("ran repair again"),
+                             check_host=lambda: None, hardlink=True, resume_work=prior, handoff_sha256=digest)
+
+    if damage:
+        with pytest.raises(ValueError, match="reviewed SHA-256" if damage == "handoff" else "payload SHA-256"):
+            resume()
+        assert not (work / "build-receipt.json").exists()
+    else:
+        result = resume()
+        assert result["verified_inputs"] == 70 and result["staging_mode"] == "hardlink"
+        assert result["handoff_sha256"] == digest
+        assets = json.loads((work / "staging-receipt.json").read_bytes())["assets"]
+        bindings = P["V"]["parse_bindings"]((prior / "prepared/input-bindings.tsv").read_text().splitlines())
+        for pin in bindings:
+            assert (work / "media" / assets[pin["role"]]).samefile(source / pin["source"])
+        assert not (work / "media" / I["SIGNATURE"]).exists()
+    assert (prior / "first-refusal.json").read_bytes() == refusal
+
+
 def test_busy_amd_does_not_touch_work_or_run_preflight(pipeline_intake):
     args, _, _ = pipeline_intake
     with (args[1] / PIPE["LOCK"]).open("rb") as running:
