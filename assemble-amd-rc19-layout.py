@@ -89,7 +89,11 @@ def assemble(prepared, media, staging_receipt, review, timeouts):
     write_new(media / I["PLAN_PATH"], plan_bytes)
     manifest = MANIFEST["build"](media, layout, readback=readback)
     write_new(review / "layout.json", PREPARE["json_bytes"](layout))
-    write_new(review / I["MANIFEST"], PREPARE["json_bytes"](manifest))
+    final = review / I["MANIFEST"]
+    partial = final.with_name(final.name + ".partial")
+    write_new(partial, PREPARE["json_bytes"](manifest))
+    require(not final.exists() and not final.is_symlink(), "manifest review destination already exists")
+    partial.rename(final)
     return manifest
 
 
