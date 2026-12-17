@@ -373,7 +373,7 @@ def test_assemble_both_profiles_into_unsigned_manifest(staged_intake):
     assert not (media / I["SIGNATURE"]).exists() and not (media / I["MANIFEST"]).exists()
 
 
-@pytest.mark.parametrize("damage", (None, "enospc", "stale", "running", "busy", "payload"))
+@pytest.mark.parametrize("damage", (None, "enospc", "stale", "vfs", "shared_store", "running", "busy", "payload"))
 def test_qualified_successor_only_stages_after_verified_openclaw(intake, fixture_manifest_driver, monkeypatch, damage):
     S = runpy.run_path(str(ROOT / "build-rc19-amd64-qualified-successor.py"))
     args, original, bridge = intake
@@ -397,6 +397,7 @@ def test_qualified_successor_only_stages_after_verified_openclaw(intake, fixture
         monkeypatch.setitem(g, name, value)
     report = {"result": "pass", "component_only": True, "installed": False, "gateway_launched": False,
               "startup_http": 200, "network_none": True, "readonly_root": True, "published_ports": 0,
+              "dedicated_overlay": True, "experimental_overlay": False, "storage_driver": "overlay",
               "owned_stop_verified": True, "base_manifest_sha256": S["BASE_MANIFEST"], "handoff_sha256": handoff,
               "plan_sha256": plan, "driver_sha256": driver, "openclaw_carrier_sha256": D["OPENCLAW_CARRIER_SHA"],
               "openclaw_config": D["OPENCLAW_IMAGE"], "transport_sha256": D["OPENCLAW_TRANSPORT_SHA"],
@@ -407,15 +408,18 @@ def test_qualified_successor_only_stages_after_verified_openclaw(intake, fixture
         report.update(result="refused", phase="rootless_image", first_failure="no space left on device")
     if damage == "stale":
         report["handoff_sha256"] = "0" * 64
+    if damage == "vfs":
+        report["storage_driver"] = "vfs"
     json_file(component / "component-receipt.json", report)
     json_file(component / D["JOURNAL"], {"identity": {"run_id": component.name, "scope": "full",
               "model": D["OPENCLAW_MODEL"], "prepared": str(component / "prepared")}, "entries": [
-              {"id": D["OPENCLAW"], "stopped": True}, {"id": D["OPENCLAW_RELAY"], "stopped": damage != "running"}]})
+              {"id": D["OPENCLAW"], "stopped": True, "store": "oci" if damage == "shared_store" else D["OPENCLAW_STORE"]},
+              {"id": D["OPENCLAW_RELAY"], "stopped": damage != "running"}]})
     registry_pin = original[D["REGISTRY_ROLE"]]
     registry_path = registry / "registry-readback.json"
     json_file(registry_path, {"result": "pass", "installed": False, "component_only": True, "gateway_launched": False,
                               "full_only": True, "original_asset_hardlink_verified": True, "manifest_sha256": S["BASE_MANIFEST"],
-                              "handoff_sha256": handoff, "driver_sha256": driver, "registry_sha256": registry_pin["sha256"],
+                              "handoff_sha256": handoff, "driver_sha256": S["REGISTRY_DRIVER"], "registry_sha256": registry_pin["sha256"],
                               "registry_size": registry_pin["size_bytes"], "routes": list(D["STOCK_GATEWAY_ROUTES"]),
                               "dedicated_bindings": ["coder", "memory", "openclaw"],
                               "negative_cases": {"altered_definition": "refused", "duplicate_port": "refused"}})

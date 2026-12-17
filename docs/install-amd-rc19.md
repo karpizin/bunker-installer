@@ -122,7 +122,13 @@ For the reviewed Media Library successor only, use
 the reviewed OpenClaw component receipt SHA-256 and stopped journal, the
 verified AMD registry readback, and a fresh private output directory on the
 producer volume. A failed import receipt, including ENOSPC, cannot authorize
-staging. The command keeps the shared run lock, uses hardlinks for all 70
+staging. A receipt from VFS or from a store other than the dedicated
+OpenClaw Overlay cannot authorize staging either. Full uses private
+`openclaw-oci` and `openclaw-tmp` directories under its runtime; Basic and
+other modules do not use that store. The import qualification can mount a
+test filesystem at the runtime path and bind the prepared inputs from
+their original volume, without a second copy of the archives.
+The command keeps the shared run lock, uses hardlinks for all 70
 payloads, and writes a new unsigned manifest. It does not modify A07n, sign,
 install, or execute the candidate. Run
 `verify-rc19-amd64-qualified-successor.py` against the retained A07n,

@@ -171,7 +171,7 @@ class TestServicePlan(unittest.TestCase):
             owned.mkdir(mode=0o700, parents=True)
             (root / "logs").mkdir()
             row = D["openclaw_service"](18789)
-            entry = {"id": D["OPENCLAW"], "kind": "oci", "container": "owned-openclaw"}
+            entry = {"id": D["OPENCLAW"], "kind": "oci", "container": "owned-openclaw", "store": D["OPENCLAW_STORE"]}
             driver.state["entries"].append(entry)
 
             def model_environment(model, grant, context):
@@ -186,6 +186,14 @@ class TestServicePlan(unittest.TestCase):
                 self.assertTrue(driver.start_openclaw(row, entry, row["argv"], row["env"], None)())
                 call = engine.call_args
             self.assertIn("--network=none", call.args)
+            self.assertEqual(call.kwargs["store"], D["OPENCLAW_STORE"])
+            self.assertIn("--storage-driver=overlay", driver.engine_prefix(D["OPENCLAW_STORE"]))
+            self.assertIn("--storage-driver=vfs", driver.engine_prefix("oci"))
+            self.assertIn("--storage-driver=vfs", driver.engine_prefix("wiki-oci"))
+            driver.prepare_openclaw_store()
+            with patch.object(driver, "systemd_podman_env", return_value=driver.env):
+                self.assertEqual(driver.engine_env(D["OPENCLAW_STORE"])["TMPDIR"], str(root / D["OPENCLAW_SCRATCH"]))
+                self.assertEqual(driver.engine_env("oci")["TMPDIR"], str(root / "tmp"))
             self.assertNotIn("--publish", call.args)
             self.assertIn("--read-only", call.args)
             self.assertIn(f"type=bind,source={owned}/openclaw-state,target=/home/node/.openclaw,rw", call.args)

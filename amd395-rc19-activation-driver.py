@@ -59,6 +59,8 @@ OPENCLAW_CLIENT = "openclaw"
 OPENCLAW_MODEL = "gemma-4-e4b-it-q6-k"
 OPENCLAW_STATE = "/home/node/.openclaw"
 OPENCLAW_CACHE = "/home/node/.cache"
+OPENCLAW_STORE = "openclaw-oci"
+OPENCLAW_SCRATCH = "openclaw-tmp"
 OPENCLAW_PORT = 18789
 OPENCLAW_MODEL_PORT = 18004
 OPENCLAW_PROBE = "/startupz"
@@ -1128,9 +1130,10 @@ class Driver:
         self.deadline = time.monotonic() + manifest["activation"]["profiles"][identity["scope"]]["timeout_seconds"]
 
     def engine_prefix(self, store):
-        require(store == "oci" or store in SYSTEMD_OCI_STORES, "unknown private OCI store")
+        require(store in {"oci", OPENCLAW_STORE} or store in SYSTEMD_OCI_STORES, "unknown private OCI store")
         command = [PODMAN, "--remote=false", "--root", str(self.root / store), "--runroot", str(self.root / (store + "-run")),
-                   "--storage-driver=vfs", "--cgroup-manager=" + ("systemd" if store in SYSTEMD_OCI_STORES else "cgroupfs"),
+                   "--storage-driver=" + ("overlay" if store == OPENCLAW_STORE else "vfs"),
+                   "--cgroup-manager=" + ("systemd" if store in SYSTEMD_OCI_STORES else "cgroupfs"),
                    "--events-backend=file"]
         config = self.root / "memory-networks"
         if store == "oci" and config.is_dir():
@@ -1149,6 +1152,8 @@ class Driver:
         return self.systemd_podman_env()
 
     def engine_env(self, store):
+        if store == OPENCLAW_STORE:
+            return self.systemd_podman_env() | {"TMPDIR": str(self.root / OPENCLAW_SCRATCH)}
         env = dict(self.systemd_podman_env() if store in SYSTEMD_OCI_STORES else self.env)
         config = self.root / "memory-containers.conf"
         if store == "oci" and config.is_file():
@@ -1222,6 +1227,7 @@ class Driver:
             (self.root / "state" / row["id"]).mkdir(mode=0o700)
         if self.state["identity"]["scope"] == "full":
             self.prepare_module_registry({row["id"]: row["port"] for row in rows})
+            self.prepare_openclaw_store()
         rootless = self.engine("info", "--format", "{{.Host.Security.Rootless}}")
         require(rootless.stdout.strip() == "true", "refusing non-rootless OCI engine")
         for row in rows:
@@ -1243,6 +1249,8 @@ class Driver:
                     unpack_valhalla(self.asset(ROADS), self.root / "state" / name / "graph",
                                     row["expand_bytes"], self.deadline)
                 store = "wiki-oci" if name == WIKI_WORKER and row["probe"] == "scheduled" else "oci"
+                if name == OPENCLAW:
+                    store = OPENCLAW_STORE
                 if name not in {WIKI_E5_ROLE, PROTOCOLIST_WORKER, MEMORY_WORKER}:
                     self.load_service_image(name, self.asset(name), row["image"], store=store)
                 info = self.engine("image", "inspect", "--format", "{{.Id}} {{.Os}} {{.Architecture}}", row["image"], store=store)
@@ -1250,7 +1258,7 @@ class Driver:
                         f"{name} OCI image does not match signed Linux AMD64 config digest")
                 if name == OPENCLAW:
                     revision = self.engine("image", "inspect", "--format",
-                                           '{{index .Config.Labels "org.opencontainers.image.revision"}}', row["image"])
+                                           '{{index .Config.Labels "org.opencontainers.image.revision"}}', row["image"], store=store)
                     require(revision.stdout.strip() == OPENCLAW_REVISION, "OpenClaw image differs from signed Apple source")
                 if name == "module-geo":
                     self.prepare_geo(row)
@@ -1368,8 +1376,9 @@ class Driver:
         raise ValueError("owned Geo readiness timed out")
 
     def load_service_image(self, name, source, image, *, store="oci"):
+        scratch = self.root / (OPENCLAW_SCRATCH if store == OPENCLAW_STORE else "tmp")
         with (self.root / "logs" / f"{name}-load.log").open("xb") as log, \
-                local_image_archive(source, name, image, self.root / "tmp", self.deadline) as local:
+                local_image_archive(source, name, image, scratch, self.deadline) as local:
             if local != source:
                 log.write(b"Using a private OCI carrier with a local alias; manifest and blobs are unchanged.\n")
                 log.flush()
@@ -1554,6 +1563,8 @@ class Driver:
     def container(self, row, entry, args, env, log, *, secrets_env=None):
         token = self.state["token"]
         memory = row["id"] in MEMORY_SERVICES
+        store = entry.get("store", "oci")
+        require(store == (OPENCLAW_STORE if row["id"] == OPENCLAW else "oci"), "invalid runtime OCI store")
         network = self.memory_network if memory else "none" if row["id"] == OPENCLAW else "host"
         command = ["run", "--detach", "--name", entry["container"], "--label", f"{OWNER}={token}",
                    "--pull=never", "--network=" + network,
@@ -1651,7 +1662,7 @@ class Driver:
             else:
                 source, mode = self.asset(key), "ro"
             command.extend(("--mount", f"type=bind,source={source},target={mount['target']},{mode}"))
-        self.engine(*command, row["image"], *args, log=log, process_env=injected)
+        self.engine(*command, row["image"], *args, log=log, process_env=injected, store=store)
         return lambda: (self.container_status(entry) or ("", None))[0] == "running"
 
     def container_status(self, entry):
@@ -1759,6 +1770,10 @@ class Driver:
     def openclaw_grant_path(self):
         return self.root / "state" / OPENCLAW / "model-grant"
 
+    def prepare_openclaw_store(self):
+        require(self.state["identity"]["scope"] == "full", "OpenClaw storage is Full-only")
+        (self.root / OPENCLAW_SCRATCH).mkdir(mode=0o700)
+
     def read_openclaw_grant(self):
         with os.fdopen(os.open(self.openclaw_grant_path(), os.O_RDONLY | os.O_NOFOLLOW), "rb") as stream:
             state = os.fstat(stream.fileno())
@@ -1807,6 +1822,7 @@ class Driver:
         require(owned_proc(os.getpid(), self.state["token"] + "-" + OPENCLAW_RELAY), "unowned OpenClaw supervisor")
         row, = (value for value in rows if value["id"] == OPENCLAW)
         owner, = (value for value in self.state["entries"] if value["id"] == OPENCLAW)
+        require(owner.get("store") == OPENCLAW_STORE, "OpenClaw journal has the wrong OCI store")
         gateway_port, = (value["port"] for value in rows if value["id"] == "gateway")
         token = self.read_openclaw_grant()
         stock = self.load_apple_openclaw_transport()
@@ -1833,7 +1849,7 @@ class Driver:
                                      f"fetch('http://127.0.0.1:{OPENCLAW_PORT}{OPENCLAW_PROBE}',"
                                      "{redirect:'error',signal:AbortSignal.timeout(1000)})"
                                      ".then(r=>process.exit(r.status===200?0:1),()=>process.exit(1))",
-                                     allowed=(0, 1), timeout=1.5)
+                                     allowed=(0, 1), timeout=1.5, store=OPENCLAW_STORE)
                 return result.returncode == 0
             except (OSError, ValueError):
                 return False
@@ -1841,9 +1857,9 @@ class Driver:
         confirm()
         stopped = Event()
         signal.signal(signal.SIGTERM, lambda *_: stopped.set())
-        command = [*self.engine_prefix("oci"), "exec", "--interactive", owner["container"], "node", "-e", stock["GUEST"]]
+        command = [*self.engine_prefix(OPENCLAW_STORE), "exec", "--interactive", owner["container"], "node", "-e", stock["GUEST"]]
         child = subprocess.Popen(command, cwd=self.root, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                 env=self.engine_env("oci") | {OWNER_ENV: os.environ[OWNER_ENV]})
+                                 env=self.engine_env(OPENCLAW_STORE) | {OWNER_ENV: os.environ[OWNER_ENV]})
         relay = stock["Relay"](child, gateway_port, OPENCLAW_MODEL, token, confirm, confirm_gateway)
         try:
             require(relay.ready.wait(timeout=10), "Apple OpenClaw model guest did not answer")
@@ -2077,6 +2093,8 @@ class Driver:
             entry = {"id": name, "kind": "native"} if native else {
                 "id": name, "kind": "oci", "container": "rc19-" + self.state["token"] + "-" + name,
             }
+            if name == OPENCLAW:
+                entry["store"] = OPENCLAW_STORE
             self.state["entries"].append(entry)
             entries[name] = entry
             write_journal(self.root, self.state)
