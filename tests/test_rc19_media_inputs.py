@@ -4,6 +4,7 @@ import json
 from pathlib import Path
 import runpy
 import tarfile
+from types import SimpleNamespace
 
 import pytest
 
@@ -13,6 +14,7 @@ P = runpy.run_path(str(ROOT / "prepare-rc19-amd64-media-inputs.py"))
 A, D, I, R = (P[key] for key in ("A", "D", "I", "R"))
 BRIDGE, ENGINE = P["BRIDGE"], P["ENGINE"]
 STAGE = runpy.run_path(str(ROOT / "stage-amd-rc19-payload.py"))
+LAYOUT = runpy.run_path(str(ROOT / "assemble-amd-rc19-layout.py"))
 
 
 def sha(raw):
@@ -51,7 +53,18 @@ def intake(tmp_path, monkeypatch):
         if settings is not None:
             config = image(path, {"os": "linux", "architecture": "amd64", "config": settings})
         else:
-            path.write_bytes(role.encode("ascii"))
+            if role == D["REGISTRY_ROLE"]:
+                modules = {}
+                for name, (_, alias, port) in D["STOCK_GATEWAY_ROUTES"].items():
+                    endpoint = (f"  endpoint: http://{alias}:{port}\n" if alias is not None
+                                else "  endpoint_env: BUNKER_PROTOCOLIST_URL\n")
+                    text = f"id: {name}\nsettings:\n{endpoint}"
+                    modules[name] = {"sha256": sha(text.encode("ascii")), "text": text}
+                monkeypatch.setitem(D["render_module_registry"].__globals__, "STOCK_MODULE_PINS",
+                                    {name: row["sha256"] for name, row in modules.items()})
+                json_file(path, {"schema": D["REGISTRY_SCHEMA"], "modules": modules})
+            else:
+                path.write_bytes(role.encode("ascii"))
             config = None
         return {"role": role, "source": rel, "size_bytes": path.stat().st_size, "sha256": sha(path.read_bytes()),
                 "oci_config_digest": config}
@@ -93,7 +106,7 @@ def intake(tmp_path, monkeypatch):
     for name, value in test_pins.items():
         monkeypatch.setitem(D, name, value)
         monkeypatch.setitem(D["validate_plan"].__globals__, name, value)
-    for installer in (I, STAGE["INSTALL"]):
+    for installer in (I, STAGE["INSTALL"], LAYOUT["STAGE"]["INSTALL"], LAYOUT["MANIFEST"]["INSTALL"]):
         monkeypatch.setitem(installer["require_protocolist_models"].__globals__, "PROTOCOLIST_MODEL_PINS_SHA",
                             I["protocolist_model_pins_sha"](pins))
     pair_engine = {key: pins[ENGINE][key] for key in ("sha256", "oci_config_digest")}
@@ -136,6 +149,92 @@ def test_qualified_pair_updates_only_bridge_and_feeds_staging(intake):
     media.mkdir(mode=0o700)
     staged = STAGE["stage"](source, media, observed, json.loads((output / "input-readback.json").read_bytes()))
     assert len(staged["assets"]) == 70 and not staged["signed"]
+
+
+@pytest.fixture
+def staged_intake(intake, monkeypatch):
+    args, original, bridge = intake
+    source, _, _, prepared = args
+    P["prepare"](*args)
+    media, review = prepared.parent / "media", prepared.parent / "review"
+    for path in (media, review):
+        path.mkdir(mode=0o700)
+    readback = json.loads((prepared / "input-readback.json").read_bytes())
+    bindings = list(P["V"]["parse_bindings"]((prepared / "input-bindings.tsv").read_text().splitlines()))
+    staged = STAGE["stage"](source, media, bindings, readback)
+    receipt = prepared.parent / "stage-receipt.json"
+    json_file(receipt, staged)
+
+    def load_fixture_driver(path):
+        assert Path(path) == ROOT / "amd395-rc19-activation-driver.py"
+        return D
+
+    monkeypatch.setitem(LAYOUT["MANIFEST"]["build"].__globals__, "runpy", SimpleNamespace(run_path=load_fixture_driver))
+    monkeypatch.setitem(LAYOUT["verified_controls"].__globals__, "PREPARE", P)
+    return (prepared, media, receipt, review, {"basic": 300, "full": 600}), original | {BRIDGE: bridge}, staged
+
+
+def test_assemble_both_profiles_into_unsigned_manifest(staged_intake):
+    args, pins, staged = staged_intake
+    prepared, media, _, review, timeouts = args
+    result = LAYOUT["assemble"](*args)
+    layout = json.loads((review / "layout.json").read_bytes())
+    assert result == json.loads((review / I["MANIFEST"]).read_bytes())
+    assert result["schema"] == I["ACTIVATION_SCHEMA"]
+    assert len(result["assets"]) == 72
+    for role, pin in pins.items():
+        assert result["assets"][role] == {"path": staged["assets"][role], "size_bytes": pin["size_bytes"],
+                                          "sha256": pin["sha256"]}
+    controls = {I["DRIVER_ROLE"], I["PLAN_ROLE"]}
+    assert (media / I["DRIVER_PATH"]).read_bytes() == (ROOT / "amd395-rc19-activation-driver.py").read_bytes()
+    assert (media / I["PLAN_PATH"]).read_bytes() == (prepared / "amd395-rc19-services.json").read_bytes()
+    basic = set(layout["profiles"]["basic"]["assets"])
+    full = set(layout["profiles"]["full"]["assets"])
+    assert basic == I["BASE_REQUIRED"] | I["BASE_ACTIVATION_DATA"] | controls
+    assert full == set(layout["assets"]) - {f"model-{model}" for model in I["MODELS"]}
+    assert BRIDGE not in basic and BRIDGE in full
+    assert len(I["selection"](result, "basic", D["OPENCLAW_MODEL"])) == len(basic) + 1
+    assert len(I["selection"](result, "full", D["OPENCLAW_MODEL"])) == 72
+    for scope, rows in json.loads((media / I["PLAN_PATH"]).read_bytes())["profiles"].items():
+        port = {row["id"]: row["port"] for row in rows}
+        assert layout["activation"]["profiles"][scope] == {"gateway_port": port["gateway"],
+                                                           "console_port": port["console"], "timeout_seconds": timeouts[scope]}
+    assert not (media / I["SIGNATURE"]).exists() and not (media / I["MANIFEST"]).exists()
+
+
+def test_refuse_payload_replaced_after_staging(staged_intake):
+    args, _, staged = staged_intake
+    file = args[1] / staged["assets"]["wiki-zh"]
+    raw = file.read_bytes()
+    file.write_bytes(b"X" + raw[1:])
+    with pytest.raises(ValueError, match="staged payload differs from the RC19 readback: wiki-zh"):
+        LAYOUT["assemble"](*args)
+    assert not list(args[3].iterdir())
+    assert file.read_bytes() == b"X" + raw[1:]
+
+
+def test_refuse_full_module_added_to_basic_layout(staged_intake, monkeypatch):
+    args, _, _ = staged_intake
+
+    def contaminated(*params):
+        layout = LAYOUT["build_layout"](*params)
+        layout["profiles"]["basic"]["assets"].append(BRIDGE)
+        return layout
+
+    monkeypatch.setitem(LAYOUT["assemble"].__globals__, "build_layout", contaminated)
+    with pytest.raises(ValueError, match="Full or undeclared component in Basic"):
+        LAYOUT["assemble"](*args)
+    assert not list(args[3].iterdir())
+
+
+def test_refuse_changed_handoff_control_before_copying_driver(staged_intake):
+    args, _, _ = staged_intake
+    with (args[0] / "amd395-rc19-services.json").open("ab") as stream:
+        stream.write(b" ")
+    with pytest.raises(ValueError, match="prepared control SHA-256 differs"):
+        LAYOUT["assemble"](*args)
+    assert not list(args[3].iterdir())
+    assert not (args[1] / I["DRIVER_PATH"]).exists()
 
 
 @pytest.mark.parametrize(("filename", "key", "value", "error"), [
