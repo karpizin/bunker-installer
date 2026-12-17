@@ -135,6 +135,25 @@ partial files. Do not retry until the cause changes and do not sign any
 outputs of a nonzero exit. There is no signing or installation step in
 this command.
 
+For an unsigned build on the producer volume, add `--hardlink-payload`
+to stage the 70 assets without copying their bytes. The owned input
+files and new private media directory must share a filesystem. The
+command refuses symlinks, never falls back to copying, verifies each
+linked file against its SHA-256, and hashes the resulting media again
+for the manifest. The linked paths share inodes with their sources:
+keep both trees read-only in use; never edit, chmod, or chown linked
+payload files in place. Use copy mode for a separately managed physical
+medium or transfer to another filesystem.
+
+After ENOSPC in staging, reuse the successful handoff rather than
+rebuilding n8n. Use the same command and frozen inputs with a **new**
+`WORK`, plus `--hardlink-payload --resume-work "$PRIOR_WORK"
+--handoff-sha256 "$REVIEWED_HANDOFF_SHA256"`. The new run rechecks the
+Wiki completion, prior refusal, independently reviewed handoff digest,
+qualified bridge receipts, and actual assets under the shared lock. It
+does not reuse or write into the partial media tree. Keep the prior
+refusal and all handoff and repair evidence.
+
 The same build steps can be run separately when diagnosing a refusal:
 
 After the RC19 n8n repair and pair check pass, run the preparation command
