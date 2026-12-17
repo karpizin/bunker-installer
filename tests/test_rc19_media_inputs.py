@@ -1,6 +1,8 @@
+import errno
 import hashlib
 import io
 import json
+import os
 from pathlib import Path
 import runpy
 import tarfile
@@ -180,6 +182,7 @@ def test_assemble_both_profiles_into_unsigned_manifest(staged_intake):
     result = LAYOUT["assemble"](*args)
     layout = json.loads((review / "layout.json").read_bytes())
     assert result == json.loads((review / I["MANIFEST"]).read_bytes())
+    assert not (review / (I["MANIFEST"] + ".partial")).exists()
     assert result["schema"] == I["ACTIVATION_SCHEMA"]
     assert len(result["assets"]) == 72
     for role, pin in pins.items():
@@ -211,6 +214,28 @@ def test_refuse_payload_replaced_after_staging(staged_intake):
         LAYOUT["assemble"](*args)
     assert not list(args[3].iterdir())
     assert file.read_bytes() == b"X" + raw[1:]
+
+
+def test_manifest_fsync_enospc_keeps_first_error_and_partial_only(staged_intake, monkeypatch):
+    args, _, _ = staged_intake
+    review = args[3]
+    original = OSError(errno.ENOSPC, "first manifest sync failure")
+    calls = 0
+
+    def fail_manifest_sync(fd):
+        nonlocal calls
+        calls += 1
+        if calls == 4:
+            raise original
+        os.fsync(fd)
+
+    monkeypatch.setitem(LAYOUT["write_new"].__globals__, "os", SimpleNamespace(fsync=fail_manifest_sync))
+    with pytest.raises(OSError) as caught:
+        LAYOUT["assemble"](*args)
+    assert caught.value is original
+    assert (review / "layout.json").is_file()
+    assert not (review / I["MANIFEST"]).exists()
+    assert (review / (I["MANIFEST"] + ".partial")).stat().st_size > 0
 
 
 def test_refuse_full_module_added_to_basic_layout(staged_intake, monkeypatch):

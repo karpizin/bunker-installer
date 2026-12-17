@@ -152,8 +152,10 @@ Give the reviewer the staged payload, `$REVIEW_DIR/layout.json` and the
 unsigned `$REVIEW_DIR/linux-amd395-rc19-kit.json` only if the command
 succeeded. The manifest builder validates both profiles for every catalog
 model and rejects a different staged file or any Full-only role in Basic.
-On refusal retain the first error and any partial unsigned tree; do not
-seal it or reuse it as a new staging target.
+The final manifest name appears only after its temporary file has been
+flushed and synced. On refusal retain the first error, any `.partial`
+manifest and the partial unsigned tree; do not seal them or reuse that
+tree as a new staging target.
 
 After review, use only the authorized product signer to create the detached
 signature for that exact descriptor. The private key and passphrase stay
