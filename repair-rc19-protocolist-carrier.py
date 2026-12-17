@@ -39,7 +39,7 @@ def beneath(path, root):
     return path == root or path.startswith(root + "/")
 
 
-def effective_sources(archive, layers):
+def effective_sources(archive, layers, *, roots=ROOTS):
     result = {}
 
     def remove(path, *, children=False):
@@ -60,7 +60,7 @@ def effective_sources(archive, layers):
                 if leaf.startswith(".wh."):
                     remove((parent + "/" if sep else "") + leaf[4:])
                     continue
-                if not any(beneath(path, root) for root in ROOTS):
+                if not any(beneath(path, root) for root in roots):
                     continue
                 normalized = PurePosixPath(path)
                 require(path == str(normalized) and ".." not in normalized.parts and not normalized.is_absolute()
@@ -69,7 +69,7 @@ def effective_sources(archive, layers):
                 if not entry.isdir():
                     remove(path, children=True)
                 result[path] = (entry, layer.extractfile(entry).read() if entry.isfile() else None)
-    require(all(root in result and result[root][0].isdir() for root in ROOTS), "missing Protocolist or GigaAM tree")
+    require(all(root in result and result[root][0].isdir() for root in roots), "missing frozen application tree")
     require(sum(len(data) for _, data in result.values() if data is not None) <= 64 << 20,
             "source payload exceeds the repair bounds")
     return result
