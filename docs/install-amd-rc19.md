@@ -183,6 +183,22 @@ The stock unenrolled Aura and MCP rows require their respective
 `unenrolled` readiness header; neither receives external configuration or
 credentials. Signed staging and integrated Gateway proof remain separate.
 
+After the n8n mode repair, use a fresh, private runtime outside the media
+in the retained loopback-only namespace and run:
+
+```sh
+python3 -B check-rc19-n8n-pair-wiring.py --media "$MEDIA" --runtime "$NEW_RUNTIME" \
+  --input-readback "$INPUT_READBACK" --bridge "$REPAIRED_BRIDGE" \
+  --bridge-sha256 "$BRIDGE_SHA256" --bridge-config "$BRIDGE_CONFIG"
+```
+
+The probe rehashes the exact AMD engine and replacement bridge, checks
+their Linux AMD64 OCI identities, and uses the activation driver's non-root
+bindings and empty workflow catalog. It requires engine readiness followed
+by HTTP 204 with `X-Bunker-N8N-State: unenrolled` from the bridge and stops
+only its own pair. The receipt is component evidence; installed F10 still
+requires executing the approved local workflow.
+
 Full Archivarius uses one signed OCI row with distinct loopback `port`
 and `store_port`. The driver starts the store and bridge from the same
 image, generates run-local credentials, keeps records and backup paths
