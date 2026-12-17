@@ -7,6 +7,10 @@ manifest still references pinned files on earlier RC tags. Those releases
 must remain publicly available. A source branch or component tag alone is
 not a product release.
 
+For producing and accepting new AMD offline candidates, see the
+[AMD release runbook](docs/amd-release-runbook.md). It is separate from the
+released 1.0 installer commands below.
+
 For the separately prepared Apple Silicon 1.2 installer, see
 [macOS 1.2 installation](docs/install-macos-1.2.md). This is not the Ubuntu
 installer below and does not imply the 1.2 assets are already published.
