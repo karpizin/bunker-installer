@@ -360,6 +360,7 @@ class TestServicePlan(unittest.TestCase):
             network = f"rc19-{token}-memory"
             details = [{"name": network, "driver": "bridge", "internal": True,
                         "dns_enabled": True, "labels": {D["OWNER"]: token}}]
+            self.assertNotIn("DBUS_SESSION_BUS_ADDRESS", driver.engine_env("oci"))
             with patch.object(driver, "engine") as podman:
                 podman.return_value.stdout = json.dumps(details)
                 driver.prepare_memory_network()
@@ -367,6 +368,15 @@ class TestServicePlan(unittest.TestCase):
                                  ("network", "create", "--driver=bridge", "--internal", "--label",
                                   f'{D["OWNER"]}={token}', network))
             self.assertIn(str(root / "memory-networks"), driver.engine_prefix("oci"))
+            self.assertIn("--cgroup-manager=cgroupfs", driver.engine_prefix("oci"))
+            with patch.object(driver, "systemd_podman_env", return_value={
+                **driver.env, "DBUS_SESSION_BUS_ADDRESS": "unix:path=/run/user/1000/bus",
+            }):
+                environment = driver.engine_env("oci")
+                self.assertEqual(environment["DBUS_SESSION_BUS_ADDRESS"], "unix:path=/run/user/1000/bus")
+                self.assertEqual(environment["CONTAINERS_CONF_OVERRIDE"], str(root / "memory-containers.conf"))
+                self.assertEqual(environment["XDG_RUNTIME_DIR"], str(root / "xdg-run"))
+            self.assertNotIn("DBUS_SESSION_BUS_ADDRESS", driver.env)
             roles = (D["MEMORY_DB"], D["MEMORY_RUNTIME"], D["MEMORY_WORKER"], D["MEMORY"])
             with patch.object(driver, "engine") as podman:
                 for role in roles:
@@ -384,6 +394,8 @@ class TestServicePlan(unittest.TestCase):
             for call in (db, api, worker, provider):
                 self.assertIn("--network=" + network, call.args)
                 self.assertNotIn(driver.memory_db_password, " ".join(call.args))
+                self.assertNotIn("DBUS_SESSION_BUS_ADDRESS", " ".join(call.args))
+                self.assertNotIn("DBUS_SESSION_BUS_ADDRESS", call.kwargs["process_env"])
             for call in (db, api, worker):
                 self.assertNotIn("--publish", call.args)
                 self.assertNotIn("BUNKER_MEMORY_TOKEN", call.kwargs["process_env"])

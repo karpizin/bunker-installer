@@ -1104,7 +1104,7 @@ class Driver:
         manager_bus = Path("/run/user") / str(os.getuid()) / "bus"
         require(manager_bus.resolve() == manager_bus and manager_bus.is_socket()
                 and manager_bus.stat().st_uid == os.getuid(),
-                "isolated workers require the current user's systemd manager for rootless resource limits")
+                "isolated Podman requires the current user's systemd bus")
         # Only Podman needs the user manager; the job does not receive this socket.
         return self.env | {"DBUS_SESSION_BUS_ADDRESS": "unix:path=" + str(manager_bus)}
 
@@ -1115,6 +1115,8 @@ class Driver:
         env = dict(self.systemd_podman_env() if store in SYSTEMD_OCI_STORES else self.env)
         config = self.root / "memory-containers.conf"
         if store == "oci" and config.is_file():
+            # Aardvark starts in a user scope even though this store uses cgroupfs.
+            env = self.systemd_podman_env()
             env["CONTAINERS_CONF_OVERRIDE"] = str(config)
         return env
 
