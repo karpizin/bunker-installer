@@ -3,6 +3,7 @@
 
 import argparse
 import base64
+import errno
 import hashlib
 import hmac
 import http.client
@@ -36,6 +37,7 @@ RELEASE = "v1.2.0-rc19"
 MANIFEST = "linux-amd395-rc19-kit.json"
 PLAN = "payload/amd395-rc19-services.json"
 JOURNAL = "driver-state.json"
+STOP_PORT_GRACE_SECONDS = 75
 OWNER = "com.bunkerai.rc19.owner"
 OWNER_ENV = "BUNKER_RC19_PROCESS_OWNER"
 PROTOCOLIST_API = "module-protocolist"
@@ -942,6 +944,24 @@ def free_port(port):
         sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         sock.bind(("127.0.0.1", port))
         sock.listen(1)
+
+
+def wait_for_stopped_ports(ports, deadline):
+    while True:
+        busy = []
+        for port in ports:
+            try:
+                free_port(port)
+            except OSError as err:
+                if err.errno != errno.EADDRINUSE:
+                    raise
+                busy.append(port)
+        if not busy:
+            return
+        remaining = deadline - time.monotonic()
+        require(remaining > 0, "owned ports did not clear after stop: " + ", ".join(map(str, busy)))
+        # A stopped listener can still prevent a bind while its connections are in TIME_WAIT.
+        time.sleep(min(0.25, remaining))
 
 
 def check_host_baseline(path):
@@ -2200,9 +2220,8 @@ class Driver:
                         "owned OCI service did not stop")
             entry["stopped"] = True
             write_journal(self.root, self.state)
-        for row in rows:
-            for port in service_ports(row):
-                free_port(port)
+        ports = sorted({port for row in rows for port in service_ports(row)})
+        wait_for_stopped_ports(ports, min(self.deadline, time.monotonic() + STOP_PORT_GRACE_SECONDS))
 
 
 def main():

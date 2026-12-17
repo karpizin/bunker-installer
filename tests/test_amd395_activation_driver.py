@@ -1,4 +1,5 @@
 import copy
+import errno
 import hashlib
 import http.client
 import io
@@ -12,8 +13,9 @@ import tarfile
 import tempfile
 from threading import Thread
 import time
+from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -21,6 +23,34 @@ D = runpy.run_path(str(ROOT / "amd395-rc19-activation-driver.py"))
 G = D["validate_plan"].__globals__
 IMAGE = "sha256:" + "a" * 64
 GEMMA = "gemma-4-e4b-it-q6-k"
+
+
+class StoppedPortTests(unittest.TestCase):
+    def test_waits_until_all_stopped_ports_can_be_bound(self):
+        busy = OSError(errno.EADDRINUSE, "temporarily busy")
+        wait = D["wait_for_stopped_ports"]
+        clock = SimpleNamespace(monotonic=lambda: 10, sleep=Mock())
+        probe = Mock(side_effect=[None, busy, None, None])
+        with patch.dict(G, {"time": clock, "free_port": probe}):
+            wait([18080, 18082], 11)
+        self.assertEqual([call.args for call in probe.call_args_list], [(18080,), (18082,), (18080,), (18082,)])
+        clock.sleep.assert_called_once_with(0.25)
+
+    def test_refuses_a_port_that_remains_occupied(self):
+        with socket.socket() as listener:
+            listener.bind(("127.0.0.1", 0))
+            listener.listen(1)
+            port = listener.getsockname()[1]
+            with self.assertRaisesRegex(ValueError, f"owned ports did not clear after stop: {port}"):
+                D["wait_for_stopped_ports"]([port], time.monotonic())
+
+    def test_does_not_retry_other_socket_errors(self):
+        error = OSError(errno.EACCES, "denied")
+        with patch.dict(G, {"free_port": Mock(side_effect=error)}):
+            with self.assertRaises(OSError) as caught:
+                D["wait_for_stopped_ports"]([18080], time.monotonic() + 1)
+            self.assertIs(caught.exception, error)
+            G["free_port"].assert_called_once_with(18080)
 
 
 def fixture():

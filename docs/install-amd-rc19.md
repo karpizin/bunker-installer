@@ -439,8 +439,14 @@ python3 -B activate-amd-rc19.py start --prepared "$PREPARED" \
 ```
 
 Use the same identity and arguments with `stop` to retire the owned run.
+After the owned services have stopped, the driver allows a bounded grace
+period for the loopback ports to become bindable. A port that remains
+occupied still blocks a successful stop receipt.
+
 An ambiguous start, failed readiness or failed stop retains the exclusive
 slot, first failure and private logs; it does not restart automatically or
 release the slot for Full. Keep the driver, prepared state and runtime journal
 unchanged until an explicit stop/recovery can be verified. No cleanup or
 legacy service restart is performed by the coordinator.
+The current `start` requires a fresh runtime. Do not treat a new run ID as a
+resume of the stopped runtime or as proof of chat persistence.
