@@ -48,17 +48,14 @@ def existing_payload(media, previous, pins, layout):
     return set(assets)
 
 
-def stage(source, media, bindings, readback, previous=None):
-    source, media = (INSTALL["canonical_dir"](path) for path in (source, media))
-    require(not source.is_relative_to(media), "input root must not be inside the media")
-    require(media.stat().st_uid == os.geteuid() and stat.S_IMODE(media.stat().st_mode) == 0o700,
-            "expected a private media directory")
+def verified_payload(bindings, readback):
     require(readback["schema"] == "bunker.amd395-rc19-input-readback/v1"
             and readback["release"] == INSTALL["RELEASE"] and readback["target"] == INSTALL["TARGET"],
             "expected the pinned AMD RC19 input readback")
     rows = {row["role"]: row for row in readback["rows"]}
     wanted = {row["role"]: row for row in bindings}
-    require(len(rows) == len(readback["rows"]) and rows.keys() == wanted.keys(), "readback coverage differs from bindings")
+    require(len(rows) == len(readback["rows"]) and len(wanted) == len(bindings) and rows.keys() == wanted.keys(),
+            "readback coverage differs from bindings")
     INSTALL["require_protocolist_models"](wanted, wanted.keys())
     INSTALL["reject_unusable_n8n"](wanted.get("module-n8n", {}))
     basic = INSTALL["BASE_REQUIRED"] | INSTALL["BASE_ACTIVATION_DATA"] | {"model-gemma-4-e4b-it-q6-k"}
@@ -71,7 +68,15 @@ def stage(source, media, bindings, readback, previous=None):
         require(all(row.get(key) == value for key, value in pin.items())
                 and row.get("status") == "matched" and row.get("observed_sha256") == pin["sha256"],
                 f"unverified input: {role}")
-    layout = {role: f"payload/{role}/{PurePosixPath(pin['source']).name}" for role, pin in wanted.items()}
+    return wanted, {role: f"payload/{role}/{PurePosixPath(pin['source']).name}" for role, pin in wanted.items()}
+
+
+def stage(source, media, bindings, readback, previous=None):
+    source, media = (INSTALL["canonical_dir"](path) for path in (source, media))
+    require(not source.is_relative_to(media), "input root must not be inside the media")
+    require(media.stat().st_uid == os.geteuid() and stat.S_IMODE(media.stat().st_mode) == 0o700,
+            "expected a private media directory")
+    wanted, layout = verified_payload(bindings, readback)
     retained = existing_payload(media, previous, wanted, layout)
     medium_bytes = sum(row["size_bytes"] for row in wanted.values())
 

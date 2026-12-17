@@ -135,16 +135,25 @@ python3 -B stage-amd-rc19-payload.py --source "$INPUT_ROOT" --media "$MEDIA" \
   --bindings "$BINDINGS" --readback "$INPUT_READBACK" --receipt "$STAGING_RECEIPT"
 ```
 
-Give the reviewer the staged payload, the release layout and the reviewed
-driver and the generated `$PREPARED/amd395-rc19-services.json` at the fixed paths described in the
-[RC19 installer notes](install-amd-rc19.md#native-activation-handoff).
-The activatable manifest builder checks both profiles for every catalog model
-and binds each payload to the verified intake:
+After all 70 files are staged, use an empty private `REVIEW_DIR` outside
+the media and the prepared directory. Supply the reviewed activation
+timeouts (seconds) for each profile. The command derives both profile
+selections and the Gateway/Console ports from the verified intake and
+the frozen plan, adds the reviewed driver and plan to the media, and
+hashes the staged files again. Do not edit the profile lists by hand.
 
 ```sh
-python3 -B build-amd-rc19-manifest.py --media-root "$MEDIA" --layout "$LAYOUT" \
-  --input-readback "$INPUT_READBACK" > "$MANIFEST_FOR_REVIEW"
+python3 -B assemble-amd-rc19-layout.py --prepared "$PREPARED" --media "$MEDIA" \
+  --staging-receipt "$STAGING_RECEIPT" --review-dir "$REVIEW_DIR" \
+  --basic-timeout-seconds "$BASIC_TIMEOUT_SECONDS" --full-timeout-seconds "$FULL_TIMEOUT_SECONDS"
 ```
+
+Give the reviewer the staged payload, `$REVIEW_DIR/layout.json` and the
+unsigned `$REVIEW_DIR/linux-amd395-rc19-kit.json` only if the command
+succeeded. The manifest builder validates both profiles for every catalog
+model and rejects a different staged file or any Full-only role in Basic.
+On refusal retain the first error and any partial unsigned tree; do not
+seal it or reuse it as a new staging target.
 
 After review, use only the authorized product signer to create the detached
 signature for that exact descriptor. The private key and passphrase stay

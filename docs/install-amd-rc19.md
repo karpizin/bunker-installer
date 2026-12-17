@@ -98,8 +98,10 @@ an installed Basic/Full profile or permission to launch the old platform.
 
 ## Native activation handoff
 
-The original v1 envelope remains preparation-only. To build an activatable
-v2 envelope, add the following to the producer layout:
+The original v1 envelope remains preparation-only. For RC19 AMD, prefer
+the [automated unsigned layout step](amd-release-runbook.md#3-assemble-seal-and-independently-verify)
+after the verified 70-input handoff and staging. Its v2 producer layout
+includes the following:
 
 - An `amd-activation-driver` asset at `payload/amd395-rc19-activation-driver.py`,
   listed in **both** profiles. The builder checks it matches this checkout.
@@ -119,7 +121,8 @@ v2 envelope, add the following to the producer layout:
   The service rows still specify their own reviewed archive expansion
   bounds; these protect payload integrity and are not free-space thresholds.
 
-For v2, pass the completed readback explicitly:
+When independently regenerating the manifest from that layout, pass the
+same completed readback explicitly:
 
 ```sh
 python3 -B build-amd-rc19-manifest.py --media-root "$MEDIA" --layout "$LAYOUT" \
