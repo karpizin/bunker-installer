@@ -353,7 +353,7 @@ class TestServicePlan(unittest.TestCase):
     def test_memory_network_keeps_secrets_and_the_internal_runtime_off_full_loopback(self):
         _, manifest = fixture()
         with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
+            root = Path(tmp).resolve()
             driver = D["Driver"](root, root, manifest, {"scope": "full"}, "owned-test")
             driver.module_secret = "fake-full-key"
             token = driver.state["token"]
@@ -374,6 +374,13 @@ class TestServicePlan(unittest.TestCase):
                     row = D["memory_service"](role, 18290)
                     driver.container(row, {"container": role}, row["argv"], row["env"], None)
             db, api, worker, provider = podman.call_args_list
+            db_socket = root / "state" / D["MEMORY_DB"] / "socket"
+            self.assertIn(f"type=bind,source={db_socket},target=/var/run/postgresql,rw", db.args)
+            self.assertEqual(db_socket.stat().st_mode & 0o777, 0o700)
+            self.assertIn("--user=999:999", db.args)
+            self.assertIn("--userns=keep-id:uid=999,gid=999", db.args)
+            self.assertIn("--read-only", db.args)
+            self.assertNotIn("/var/run/postgresql:rw,noexec,nosuid,nodev,size=8m,uid=999,gid=999,mode=0775", db.args)
             for call in (db, api, worker, provider):
                 self.assertIn("--network=" + network, call.args)
                 self.assertNotIn(driver.memory_db_password, " ".join(call.args))
@@ -388,6 +395,22 @@ class TestServicePlan(unittest.TestCase):
             self.assertIn(f":{driver.memory_db_password}@mem0plus-runtime-db:5432/memory_runtime",
                           api.kwargs["process_env"]["MEMORY_RUNTIME_POSTGRES_DSN"])
             self.assertNotIn("MEMORY_RUNTIME_POSTGRES_DSN", provider.kwargs["process_env"])
+
+    def test_memory_postgres_refuses_an_existing_socket_mount(self):
+        _, manifest = fixture()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            role = D["MEMORY_DB"]
+            state = root / "state" / role
+            state.mkdir(parents=True)
+            (state / "socket").symlink_to(root)
+            driver = D["Driver"](root, root, manifest, {"scope": "full"}, "owned-test")
+            driver.memory_network = "owned-network"
+            row = D["memory_service"](role)
+            with patch.object(driver, "engine") as podman:
+                with self.assertRaisesRegex(ValueError, "new private PostgreSQL socket"):
+                    driver.container(row, {"container": role}, row["argv"], row["env"], None)
+            podman.assert_not_called()
 
     def test_memory_readiness_requires_the_authenticated_production_backend(self):
         _, manifest = fixture()

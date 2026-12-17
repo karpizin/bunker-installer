@@ -128,6 +128,7 @@ MEMORY_IMAGES = {
 MEMORY_DB_ALIAS = "mem0plus-runtime-db"
 MEMORY_RUNTIME_ALIAS = "mem0plus-runtime"
 MEMORY_DB_DATA = "/var/lib/postgresql/data"
+MEMORY_DB_SOCKET = "/var/run/postgresql"
 MEMORY_PROVIDER_PORT = 8092
 MEMORY_TOKEN_KEY = "full-config/BUNKER_MEMORY_TOKEN"
 MEMORY_READY = {"backend": "mem0plus-runtime-v1"}
@@ -1525,8 +1526,13 @@ class Driver:
             command.extend(("--read-only", "--tmpfs", "/tmp:rw,noexec,nosuid,nodev,size=64m,mode=1777",
                             "--tmpfs", "/home/node/.cache:rw,noexec,nosuid,nodev,size=1g,uid=1000,gid=1000,mode=0700"))
         elif row["id"] == MEMORY_DB:
+            socket_root = self.root / "state" / MEMORY_DB / "socket"
+            require(socket_root.parent.resolve(strict=True) == socket_root.parent and not os.path.lexists(socket_root),
+                    "expected a new private PostgreSQL socket directory")
+            socket_root.mkdir(mode=0o700)
+            # keep-id maps the owner of the private bind mount to PostgreSQL's UID/GID 999.
             command.extend(("--read-only", "--tmpfs", "/tmp:rw,noexec,nosuid,nodev,size=64m,mode=1777",
-                            "--tmpfs", "/var/run/postgresql:rw,noexec,nosuid,nodev,size=8m,uid=999,gid=999,mode=0775"))
+                            "--mount", f"type=bind,source={socket_root},target={MEMORY_DB_SOCKET},rw"))
         if row["entrypoint"] is not None:
             command.extend(("--entrypoint", row["entrypoint"]))
         for key, value in env.items():
