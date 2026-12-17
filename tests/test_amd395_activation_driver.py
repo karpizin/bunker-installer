@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import runpy
+import socket
 import subprocess
 import tarfile
 import tempfile
@@ -423,6 +424,45 @@ class TestServicePlan(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "new private PostgreSQL socket"):
                     driver.container(row, {"container": role}, row["argv"], row["env"], None)
             podman.assert_not_called()
+
+    def test_full_memory_socket_requires_private_mount_and_preserves_owned_state_on_stop(self):
+        check = D["full_memory_socket"]
+        with tempfile.TemporaryDirectory(dir="/tmp") as tmp, socket.socket(socket.AF_UNIX) as listener:
+            root = Path(tmp).resolve()
+            source = root / "host.sock"
+            target = root / "xdg-run" / "systemd" / "private"
+            target.parent.parent.mkdir(mode=0o700)
+            target.parent.mkdir(mode=0o700)
+            listener.bind(str(source))
+            os.link(source, target)
+            mount = f"29 1 1:1 / / rw - ext4 root rw\n31 29 0:44 /host {target} rw - tmpfs tmpfs rw\n"
+            check(root, source, mount, fresh=True)
+            with self.assertRaisesRegex(ValueError, "mounted privately"):
+                check(root, source, "", fresh=True)
+            with self.assertRaisesRegex(ValueError, "mounted privately"):
+                check(root, source, mount.replace("rw -", "rw shared:5 -"), fresh=True)
+            (target.parent.parent / "podman").mkdir()
+            check(root, source, mount, fresh=False)
+            with self.assertRaisesRegex(ValueError, "private Full"):
+                check(root, source, mount, fresh=True)
+            target.unlink()
+            target.symlink_to(source)
+            with self.assertRaisesRegex(ValueError, "current user's manager socket"):
+                check(root, source, mount, fresh=False)
+
+    def test_full_stop_requires_the_original_mount_namespace(self):
+        _, manifest = fixture()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            driver = D["Driver"](root, root, manifest, {"scope": "full"}, ["boot", 1, 2])
+            D["write_journal"](root, {**driver.state, "mount_namespace": [5, 6]})
+            with patch.dict(G, {"full_mount_identity": lambda root, *, fresh: [5, 7]}):
+                with patch.object(driver, "engine") as podman:
+                    with self.assertRaisesRegex(ValueError, "mount namespace differs"):
+                        driver.stop([])
+                    podman.assert_not_called()
+            with patch.dict(G, {"full_mount_identity": lambda root, *, fresh: [5, 6]}):
+                driver.stop([])
 
     def test_memory_readiness_requires_the_authenticated_production_backend(self):
         _, manifest = fixture()

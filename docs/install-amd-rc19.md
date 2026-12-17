@@ -347,7 +347,8 @@ F12/F25 checks on the actual Gemma E4B run.
 Full Memory uses the four roles from the signed Apple graph:
 `pgvector`, `memory-runtime`, `memory-runtime-worker` (the same Linux
 image with the stock worker command) and `module-memory`. Only pgvector
-owns persistent state; its socket uses the stock private tmpfs. The DB
+owns persistent state; on Linux its socket uses a private writable bind mount under
+the run's state with PostgreSQL's mapped UID/GID 999, while its root stays read-only. The DB
 and runtime credentials are generated for the run, and the same derived
 Memory token is delivered to the authenticated provider and Gateway.
 No file-backend fallback is allowed.
@@ -378,6 +379,22 @@ Vulkan access, and compatible `/usr/bin/node` and rootless `/usr/bin/podman`
 already available. Podman uses the namespace's local network and private
 graph/run roots; there is no image pull, port forwarding or access to a shared
 container daemon. Stopping does not remove images, work state, or logs.
+
+For Full only, the operator must also provision and retain a mount namespace
+with private propagation. Before start, create
+`$RUNTIME_ROOT/$RUN_ID/xdg-run/systemd` for the non-root runtime user (all
+three directories owned by that user and mode 0700, no symlinks or other
+files), and create an empty mountpoint named `private` there. Inside the
+retained mount namespace only, verify that
+`/run/user/<runtime-uid>/systemd/private` is the canonical socket owned by the
+runtime user, then bind that socket file to the mountpoint. Do not mount the
+user runtime directory; the single socket is needed by Podman's host-side
+internal DNS helper and must not be passed into any container. Run the
+coordinator as the non-root user inside both namespaces. Keep the same
+namespaces and socket bind through confirmed stop; preserve the journal on
+any refusal. The signed driver checks the socket inode and private mount,
+records the mount namespace, and refuses a stop in a different one. Basic
+must still use a new run ID without precreating its run directory.
 
 The driver writes a single JSON object to stdout: `schema` (the protocol above),
 `identity` containing `release`, `run_id`, `scope`, `model`, `manifest_sha256`,

@@ -282,6 +282,42 @@ def namespace():
     return [Path("/proc/sys/kernel/random/boot_id").read_text().strip(), value.st_dev, value.st_ino]
 
 
+def private_mount(path, mountinfo):
+    matches = []
+    for line in mountinfo.splitlines():
+        fields = line.partition(" - ")[0].split()
+        if len(fields) >= 6:
+            target = re.sub(r"\\(040|011|012|134)", lambda match: chr(int(match[1], 8)), fields[4])
+            if target == str(path):
+                matches.append(fields[6:])
+    return len(matches) == 1 and not any(field.startswith(("shared:", "master:", "propagate_from:"))
+                                         for field in matches[0])
+
+
+def full_memory_socket(runtime, source, mountinfo, *, fresh):
+    uid = os.geteuid()
+    xdg = runtime / "xdg-run"
+    systemd = xdg / "systemd"
+    target = systemd / "private"
+    for directory, child in ((xdg, systemd), (systemd, target)):
+        info = directory.lstat()
+        require(stat.S_ISDIR(info.st_mode) and info.st_uid == uid and stat.S_IMODE(info.st_mode) == 0o700
+                and (not fresh or set(directory.iterdir()) == {child}), "expected a private Full user-manager socket directory")
+    for path in (source, target):
+        info = path.lstat()
+        require(path.resolve(strict=True) == path and stat.S_ISSOCK(info.st_mode) and info.st_uid == uid,
+                "expected the current user's manager socket")
+    require(target.samefile(source) and private_mount(Path("/"), mountinfo) and private_mount(target, mountinfo),
+            "expected the verified user-manager socket bind mounted privately for Full")
+
+
+def full_mount_identity(runtime, *, fresh):
+    source = Path("/run/user") / str(os.getuid()) / "systemd" / "private"
+    full_memory_socket(runtime, source, Path("/proc/self/mountinfo").read_text(), fresh=fresh)
+    info = Path("/proc/self/ns/mnt").stat()
+    return [info.st_dev, info.st_ino]
+
+
 def portable(path):
     value = PurePosixPath(path)
     require(not value.is_absolute() and value.parts and ".." not in value.parts
@@ -1162,6 +1198,9 @@ class Driver:
 
     def prepare(self, rows):
         require(not (self.root / JOURNAL).exists(), "driver journal already exists")
+        full = self.state["identity"]["scope"] == "full"
+        if full:
+            self.state["mount_namespace"] = full_mount_identity(self.root, fresh=True)
         check_host_baseline(self.asset("host-packages"))
         for row in rows:
             for port in service_ports(row):
@@ -1174,7 +1213,8 @@ class Driver:
         require(all(os.access(tool, os.X_OK) for tool in (PODMAN, NODE)), "required native Node or rootless Podman is missing")
         write_journal(self.root, self.state)
         for key in ("HOME", "XDG_RUNTIME_DIR", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "TMPDIR"):
-            Path(self.env[key]).mkdir(mode=0o700)
+            if not (full and key == "XDG_RUNTIME_DIR"):
+                Path(self.env[key]).mkdir(mode=0o700)
         for directory in ("logs", "native", "state"):
             (self.root / directory).mkdir(mode=0o700)
         for row in rows:
@@ -2105,6 +2145,9 @@ class Driver:
         stored = read_json(path)
         require(stored["identity"] == self.state["identity"] and stored["namespace"] == self.netns,
                 "journal owner or network namespace differs")
+        if "mount_namespace" in stored:
+            require(stored["mount_namespace"] == full_mount_identity(self.root, fresh=False),
+                    "the retained Full mount namespace differs from the start")
         self.state = stored
         for entry in reversed(self.state["entries"]):
             if entry.get("stopped"):

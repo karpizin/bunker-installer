@@ -36,6 +36,17 @@ def private_dir(path):
     return root
 
 
+def create_run_directory(run_dir, scope):
+    if scope == "full":
+        root = private_dir(run_dir)
+        expected = root / "xdg-run"
+        require(set(root.iterdir()) == {expected}, "expected only the preprovisioned Full runtime; preserve prior attempts")
+        private_dir(expected)
+    else:
+        require(not os.path.lexists(run_dir), "run ID already used; preserve the first result")
+        run_dir.mkdir(mode=0o700)
+
+
 @contextmanager
 def locked(root):
     descriptor = os.open(root / ".activation.lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
@@ -152,9 +163,8 @@ def control(action, state, root, run_id, reviewed_sha, scope, model, *, key_fing
         run_dir = root / run_id
         if action == "start":
             require(active is None, "another run owns this runtime root; stop or recover it first")
-            require(not os.path.lexists(run_dir), "run ID already used; preserve the first result")
             assert_ports_free(policy)
-            run_dir.mkdir(mode=0o700)
+            create_run_directory(run_dir, scope)
             journal = {"identity": identity, "phase": "starting", "first_failure": None}
             write_record(run_dir, "activation.json", journal)
             write_record(root, SLOT, {"run": identity})

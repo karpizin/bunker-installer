@@ -372,10 +372,31 @@ print(json.dumps({'schema': 'bunker.amd395-activation-driver/v1', 'identity': id
 
     def test_full_cannot_claim_success_with_only_basic_services(self):
         self.activate_fixture(scope="full")
+        runtime = self.runtime / self.id
+        runtime.mkdir(mode=0o700)
+        (runtime / "xdg-run").mkdir(mode=0o700)
         with self.assertRaisesRegex(RuntimeError, "start not confirmed"):
             self.control("start", scope="full")
         data = json.loads((self.runtime / self.id / "activation.json").read_text())
         self.assertIn("wrong service coverage", data["first_failure"])
+
+    def test_full_runtime_refuses_prior_state_and_symlink(self):
+        create = ACTIVATION["create_run_directory"]
+        runtime = self.runtime / self.id
+        runtime.mkdir(mode=0o700)
+        target = runtime / "xdg-run"
+        target.symlink_to(self.runtime)
+        with self.assertRaises((ValueError, OSError)):
+            create(runtime, "full")
+        target.unlink()
+        target.mkdir(mode=0o700)
+        self.assertIsNone(create(runtime, "full"))
+        with self.assertRaisesRegex(ValueError, "run ID already used"):
+            create(runtime, "basic")
+        (runtime / "activation.json").write_text("first result")
+        with self.assertRaisesRegex(ValueError, "preserve prior attempts"):
+            create(runtime, "full")
+        self.assertEqual((runtime / "activation.json").read_text(), "first result")
 
     def test_corrupted_ownership_record_cannot_be_overwritten(self):
         self.activate_fixture()
