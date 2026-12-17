@@ -183,8 +183,25 @@ The stock unenrolled Aura and MCP rows require their respective
 `unenrolled` readiness header; neither receives external configuration or
 credentials. Signed staging and integrated Gateway proof remain separate.
 
-After the n8n mode repair, use a fresh, private runtime outside the media
-in the retained loopback-only namespace and run:
+After the AMD stand is free and the retained loopback-only namespace is
+confirmed, derive and qualify the exact n8n repair in one command:
+
+```sh
+python3 -B repair-rc19-n8n-bridge.py --parent "$ORIGINAL_BRIDGE" \
+  --media "$MEDIA" --input-readback "$INPUT_READBACK" --work-parent "$HOME"
+```
+
+Use the original RC19 archive for `--parent`, not a registry tag. The command
+creates a new private work directory and uses the reviewed mode-repair recipe
+with no pull or network access. It checks the original archive and OCI config,
+keeps the original source and layers, and verifies that the repaired executable
+has mode 0555 and unchanged bytes as UID 10001. It rehashes the export and
+hands it to the pair probe in a separate private runtime. Use the resulting
+`module-n8n-binding.tsv` only after `pair-receipt.json` passes. These are local
+build and component receipts, not an installed F10 result.
+
+If the exact repaired archive is already available, run just the pair check
+in a fresh private runtime outside the media:
 
 ```sh
 python3 -B check-rc19-n8n-pair-wiring.py --media "$MEDIA" --runtime "$NEW_RUNTIME" \
