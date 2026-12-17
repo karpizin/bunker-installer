@@ -1,0 +1,3 @@
+ARG RC19_WIKI_PARENT
+FROM ${RC19_WIKI_PARENT}
+RUN chmod 0444 /app/index_zim.py

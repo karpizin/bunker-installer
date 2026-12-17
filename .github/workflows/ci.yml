@@ -14,7 +14,14 @@ jobs:
         os: [ubuntu-22.04, ubuntu-24.04]
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
       - name: Check shell syntax
-        run: sh -n install.sh
-      - name: Test pinned bootstrap entry
-        run: python3 -m unittest discover -s tests -v
+        run: |
+          sh -n install.sh
+          for script in *rc19*.sh; do bash -n "$script"; done
+      - name: Test installer and RC19 AMD tooling
+        run: |
+          python -m pip install pytest==8.4.2
+          python -m pytest -q
