@@ -168,7 +168,7 @@ class TestServicePlan(unittest.TestCase):
             identity = {"scope": "full", "model": GEMMA, "run_id": "amd-rc19-openclaw", "manifest_sha256": "1" * 64}
             driver = D["Driver"](root, root, manifest, identity, "owned-test")
             owned = root / "state" / D["OPENCLAW"]
-            owned.mkdir(parents=True)
+            owned.mkdir(mode=0o700, parents=True)
             (root / "logs").mkdir()
             row = D["openclaw_service"](18789)
             entry = {"id": D["OPENCLAW"], "kind": "oci", "container": "owned-openclaw"}
@@ -189,6 +189,10 @@ class TestServicePlan(unittest.TestCase):
             self.assertNotIn("--publish", call.args)
             self.assertIn("--read-only", call.args)
             self.assertIn(f"type=bind,source={owned}/openclaw-state,target=/home/node/.openclaw,rw", call.args)
+            cache = owned / "openclaw-cache"
+            self.assertIn(f"type=bind,source={cache},target={D['OPENCLAW_CACHE']},rw", call.args)
+            self.assertEqual(cache.stat().st_mode & 0o777, 0o700)
+            self.assertFalse(any("uid=1000,gid=1000,mode=" in arg for arg in call.args))
             self.assertIn("BUNKER_LLM_URL=http://127.0.0.1:18004", call.args)
             self.assertIn(f"BUNKER_OPENCLAW_MODEL={GEMMA}", call.args)
             token = driver.read_openclaw_grant()
@@ -198,6 +202,8 @@ class TestServicePlan(unittest.TestCase):
             self.assertNotIn("BUNKER_CORE_LLM_TOKEN", spawn.call_args.args[3])
             self.assertEqual(spawn.call_args.args[0]["id"], D["OPENCLAW_RELAY"])
             self.assertIn("openclaw-supervise", spawn.call_args.args[1])
+            with self.assertRaisesRegex(ValueError, "new private OpenClaw cache"):
+                driver.container(row, entry, row["argv"], row["env"], None)
             driver.state["identity"]["model"] = "qwen"
             with self.assertRaisesRegex(ValueError, "requires the selected Gemma"):
                 driver.start_openclaw(row, entry, row["argv"], row["env"], None)

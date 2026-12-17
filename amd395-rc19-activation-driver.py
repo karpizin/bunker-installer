@@ -58,6 +58,7 @@ OPENCLAW = "module-openclaw"
 OPENCLAW_CLIENT = "openclaw"
 OPENCLAW_MODEL = "gemma-4-e4b-it-q6-k"
 OPENCLAW_STATE = "/home/node/.openclaw"
+OPENCLAW_CACHE = "/home/node/.cache"
 OPENCLAW_PORT = 18789
 OPENCLAW_MODEL_PORT = 18004
 OPENCLAW_PROBE = "/startupz"
@@ -1565,8 +1566,15 @@ class Driver:
         elif row["id"] in {PROTOCOLIST_API, PROTOCOLIST_WORKER, MEDIA_LIBRARY}:
             command.extend(("--read-only", "--tmpfs", "/tmp:rw,noexec,nosuid,nodev,size=256m,mode=1777"))
         elif row["id"] == OPENCLAW:
+            owner_root = self.root / "state" / OPENCLAW
+            owner_info = owner_root.lstat()
+            cache = owner_root / "openclaw-cache"
+            require(owner_root.resolve(strict=True) == owner_root and stat.S_ISDIR(owner_info.st_mode)
+                    and owner_info.st_uid == os.geteuid() and stat.S_IMODE(owner_info.st_mode) == 0o700
+                    and not os.path.lexists(cache), "expected a new private OpenClaw cache directory")
+            cache.mkdir(mode=0o700)
             command.extend(("--read-only", "--tmpfs", "/tmp:rw,noexec,nosuid,nodev,size=64m,mode=1777",
-                            "--tmpfs", "/home/node/.cache:rw,noexec,nosuid,nodev,size=1g,uid=1000,gid=1000,mode=0700"))
+                            "--mount", f"type=bind,source={cache},target={OPENCLAW_CACHE},rw"))
         elif row["id"] == MEMORY_DB:
             socket_root = self.root / "state" / MEMORY_DB / "socket"
             require(socket_root.parent.resolve(strict=True) == socket_root.parent and not os.path.lexists(socket_root),
