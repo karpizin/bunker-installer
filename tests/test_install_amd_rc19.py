@@ -3,11 +3,13 @@ import errno
 import hashlib
 import importlib.util
 import json
+import os
 from pathlib import Path
 import runpy
 import subprocess
 import sys
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, call, patch
 
@@ -143,19 +145,57 @@ class TestInstallAMDRC19(unittest.TestCase):
         self.assertTrue(result["prepared"])
 
     def test_actual_no_space_during_prepare_does_not_write_success_receipt(self):
-        verify_asset = INSTALL.verify_asset
-
-        def verify_or_write(media, row, destination=None):
-            if destination is not None:
-                raise OSError(errno.ENOSPC, "No space left")
-            return verify_asset(media, row)
-
-        with patch.object(INSTALL, "check_host"), patch.object(INSTALL, "verify_asset", side_effect=verify_or_write):
+        with patch.object(INSTALL, "check_host"), patch.object(INSTALL.os, "link",
+                side_effect=OSError(errno.ENOSPC, "No space left")):
             with self.assertRaises(OSError) as error:
                 self.run_kit(action="prepare", state=self.state)
         self.assertEqual(error.exception.errno, errno.ENOSPC)
         self.assertTrue(self.state.exists())
         self.assertFalse((self.state / INSTALL.RECEIPT).exists())
+
+    def test_prepare_links_every_signed_asset_without_copy(self):
+        with patch.object(INSTALL, "check_host"):
+            self.run_kit(scope="full", action="prepare", state=self.state)
+        for row in self.manifest["assets"].values():
+            source, target = self.media / row["path"], self.state / row["path"]
+            self.assertTrue(os.path.samefile(source, target))
+            self.assertEqual(source.stat().st_nlink, 2)
+        for name in INSTALL.TRUST_FILES:
+            self.assertFalse(os.path.samefile(self.media / name, self.state / name))
+
+    def test_link_refusal_never_falls_back_to_copy(self):
+        with patch.object(INSTALL, "check_host"), patch.object(INSTALL.os, "link",
+                side_effect=OSError(errno.EXDEV, "Cross-device link")):
+            with self.assertRaises(OSError) as error:
+                self.run_kit(action="prepare", state=self.state)
+        self.assertEqual(error.exception.errno, errno.EXDEV)
+        self.assertFalse((self.state / INSTALL.RECEIPT).exists())
+        self.assertFalse(any(path.is_file() for path in self.state.rglob("*")))
+
+    def test_copy_flag_cannot_force_same_filesystem_copy(self):
+        with patch.object(INSTALL, "check_host"):
+            INSTALL.run("prepare", self.media, self.sha, "basic", MODEL, self.state,
+                        key_fingerprint=self.test_fingerprint, copy_from_media=True)
+        row = self.manifest["assets"]["gateway"]
+        self.assertTrue(os.path.samefile(self.media / row["path"], self.state / row["path"]))
+
+    def test_cross_filesystem_copy_requires_explicit_opt_in(self):
+        source_stat = Path.stat
+
+        def other_device(path, *args, **kwargs):
+            info = source_stat(path, *args, **kwargs)
+            if path == self.root:
+                return SimpleNamespace(st_uid=info.st_uid, st_mode=info.st_mode, st_dev=info.st_dev + 1)
+            return info
+
+        with patch.object(INSTALL, "check_host"), patch.object(Path, "stat", other_device):
+            with self.assertRaisesRegex(ValueError, "requires --copy-from-media"):
+                self.run_kit(action="prepare", state=self.state)
+            self.assertFalse(self.state.exists())
+            INSTALL.run("prepare", self.media, self.sha, "basic", MODEL, self.state,
+                        key_fingerprint=self.test_fingerprint, copy_from_media=True)
+        row = self.manifest["assets"]["gateway"]
+        self.assertFalse(os.path.samefile(self.media / row["path"], self.state / row["path"]))
 
     def test_host_gate_leaves_state_absent(self):
         with patch.object(INSTALL.platform, "system", return_value="Darwin"):

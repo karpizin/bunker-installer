@@ -212,7 +212,8 @@ def verify_asset(media, row, destination=None):
     digest = hashlib.sha256()
     remaining = row["size_bytes"]
     with regular_file(media, row["path"]) as source:
-        require(os.fstat(source.fileno()).st_size == remaining, f"payload size differs: {row['path']}")
+        before = os.fstat(source.fileno())
+        require(before.st_size == remaining, f"payload size differs: {row['path']}")
         while remaining:
             block = source.read(min(BLOCK, remaining))
             require(block, f"payload truncated: {row['path']}")
@@ -221,6 +222,29 @@ def verify_asset(media, row, destination=None):
             if destination is not None:
                 destination.write(block)
         require(not source.read(1) and digest.hexdigest() == row["sha256"], f"payload SHA-256 differs: {row['path']}")
+        after = os.fstat(source.fileno())
+        require((before.st_size, before.st_mtime_ns, before.st_ctime_ns)
+                == (after.st_size, after.st_mtime_ns, after.st_ctime_ns),
+                f"payload changed while verifying: {row['path']}")
+
+
+def link_verified_payload(source, source_path, destination, destination_path, pin):
+    """Share an owned, verified input inode without changing its permissions."""
+    with regular_file(source, source_path) as stream:
+        original = os.fstat(stream.fileno())
+        require(original.st_uid == os.geteuid(), f"hardlink source has a different owner: {source_path}")
+        require(original.st_dev == destination.stat().st_dev, f"hardlink needs the same filesystem: {source_path}")
+        target = destination / destination_path
+        os.link(source / source_path, target, follow_symlinks=False)
+        linked = target.lstat()
+        require(stat.S_ISREG(linked.st_mode) and os.path.samestat(original, linked),
+                f"hardlink source changed during staging: {source_path}")
+        verify_asset(destination, dict(pin, path=destination_path))
+        with regular_file(source, source_path) as current:
+            require(os.path.samestat(original, os.fstat(current.fileno()))
+                    and os.path.samestat(original, target.lstat()),
+                    f"hardlink source or target changed during staging: {source_path}")
+    sync_directory(target.parent)
 
 
 def check_host():
@@ -256,7 +280,7 @@ def sync_directory(path):
         os.close(descriptor)
 
 
-def prepare(media, state, files, verify, rows):
+def prepare(media, state, files, verify, rows, *, copy_from_media=False):
     check_host()
     state = state.absolute()
     parent = canonical_dir(state.parent)
@@ -266,14 +290,29 @@ def prepare(media, state, files, verify, rows):
     if state.exists():
         checked_replay(state, files, verify, rows)
         return
+    cross_device = set()
+    for row in rows:
+        with regular_file(media, row["path"]) as stream:
+            original = os.fstat(stream.fileno())
+            if original.st_dev != info.st_dev:
+                require(copy_from_media, "cross-filesystem preparation requires --copy-from-media")
+                cross_device.add(row["path"])
+            else:
+                media_info = media.stat()
+                require(original.st_uid == os.geteuid() and media_info.st_uid == os.geteuid()
+                        and not media_info.st_mode & 0o022,
+                        f"same-filesystem input must be owner-controlled: {row['path']}")
     state.mkdir(mode=0o700)
     for row in rows:
         target = state / row["path"]
-        target.parent.mkdir(parents=True, exist_ok=True)
-        with target.open("xb") as output:
-            verify_asset(media, row, output)
-            output.flush()
-            os.fsync(output.fileno())
+        target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        if row["path"] not in cross_device:
+            link_verified_payload(media, row["path"], state, row["path"], row)
+        else:
+            with target.open("xb") as output:
+                verify_asset(media, row, output)
+                output.flush()
+                os.fsync(output.fileno())
     for name, raw in files.items():
         with (state / name).open("xb") as output:
             output.write(raw)
@@ -298,7 +337,8 @@ def preparation_result(reviewed_sha, scope, model, rows, prepared):
             "prepared": prepared, "activated": False}
 
 
-def run(action, media, reviewed_sha, scope, model, state=None, *, key_fingerprint=PRODUCT_KEY):
+def run(action, media, reviewed_sha, scope, model, state=None, *, key_fingerprint=PRODUCT_KEY,
+        copy_from_media=False):
     media = canonical_dir(media)
     manifest, files = read_trust(media, reviewed_sha, key_fingerprint=key_fingerprint)
     rows = selection(manifest, scope, model)
@@ -307,7 +347,7 @@ def run(action, media, reviewed_sha, scope, model, state=None, *, key_fingerprin
     result = preparation_result(reviewed_sha, scope, model, rows, action == "prepare")
     if action == "prepare":
         require(state is not None, "prepare requires a new state directory")
-        prepare(media, state, files, TRUST["canonical"](result), rows)
+        prepare(media, state, files, TRUST["canonical"](result), rows, copy_from_media=copy_from_media)
     return result
 
 
@@ -319,12 +359,16 @@ def main():
     parser.add_argument("--scope", required=True, choices=("basic", "full"))
     parser.add_argument("--model", required=True, choices=sorted(MODELS))
     parser.add_argument("--state-dir", type=Path)
+    parser.add_argument("--copy-from-media", action="store_true",
+                        help="Explicitly allow copying from a different filesystem; local inputs are always linked")
     args = parser.parse_args()
     if (args.action == "prepare") != (args.state_dir is not None):
         parser.error("--state-dir is required only for prepare")
+    if args.copy_from_media and args.action != "prepare":
+        parser.error("--copy-from-media is only valid for prepare")
     try:
         print(json.dumps(run(args.action, args.media_root, args.manifest_sha256, args.scope, args.model,
-                             args.state_dir), sort_keys=True))
+                             args.state_dir, copy_from_media=args.copy_from_media), sort_keys=True))
     except (OSError, ValueError, subprocess.SubprocessError) as err:
         parser.exit(2, f"AMD RC19 installation refused: {err}\n")
 

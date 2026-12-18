@@ -135,15 +135,15 @@ partial files. Do not retry until the cause changes and do not sign any
 outputs of a nonzero exit. There is no signing or installation step in
 this command.
 
-For an unsigned build on the producer volume, add `--hardlink-payload`
-to stage the 70 assets without copying their bytes. The owned input
+An unsigned build on the producer volume stages the 70 assets using
+hardlinks by default (`--hardlink-payload` remains accepted). The owned input
 files and new private media directory must share a filesystem. The
 command refuses symlinks, never falls back to copying, verifies each
 linked file against its SHA-256, and hashes the resulting media again
 for the manifest. The linked paths share inodes with their sources:
 keep both trees read-only in use; never edit, chmod, or chown linked
-payload files in place. Use copy mode for a separately managed physical
-medium or transfer to another filesystem.
+payload files in place. Only the standalone stager's explicit
+`--copy-from-media` permits copying from a different filesystem.
 
 After ENOSPC in staging, reuse the successful handoff rather than
 rebuilding n8n. Use the same command and frozen inputs with a **new**
@@ -194,7 +194,7 @@ Only a successful command with a complete `handoff.json` (written last)
 qualifies these files for staging. It records SHA-256 for the output
 controls and the component evidence. If verification or a write fails,
 retain the first error and any partial outputs without staging them.
-Stage into a new private directory; the stager hashes the copies again.
+Stage into a new private directory; the stager hashes the linked files again.
 
 ```sh
 BINDINGS="$PREPARED/input-bindings.tsv"

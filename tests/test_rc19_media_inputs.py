@@ -486,11 +486,22 @@ def test_refuse_payload_replaced_after_staging(staged_intake):
     args, _, staged = staged_intake
     file = args[1] / staged["assets"]["wiki-zh"]
     raw = file.read_bytes()
+    file.unlink()
     file.write_bytes(b"X" + raw[1:])
-    with pytest.raises(ValueError, match="staged payload differs from the RC19 readback: wiki-zh"):
+    with pytest.raises(ValueError, match="payload SHA-256 differs: payload/wiki-zh/wiki-zh.zim"):
         LAYOUT["assemble"](*args)
     assert not list(args[3].iterdir())
     assert file.read_bytes() == b"X" + raw[1:]
+
+
+def test_refuse_shared_payload_mutated_in_place(staged_intake):
+    args, _, staged = staged_intake
+    file = args[1] / staged["assets"]["wiki-zh"]
+    raw = file.read_bytes()
+    file.write_bytes(b"X" + raw[1:])
+    with pytest.raises(ValueError, match="payload SHA-256 differs"):
+        LAYOUT["assemble"](*args)
+    assert not list(args[3].iterdir())
 
 
 def test_manifest_fsync_enospc_keeps_first_error_and_partial_only(staged_intake, monkeypatch):

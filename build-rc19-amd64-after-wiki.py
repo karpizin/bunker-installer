@@ -183,7 +183,7 @@ def reviewed_resume(source, prior, pins, digest):
     return prepared
 
 
-def build(source, intake, wiki_run, operator, work, timeouts, *, hardlink=False, resume_work=None,
+def build(source, intake, wiki_run, operator, work, timeouts, *, hardlink=True, resume_work=None,
           handoff_sha256=None, repair=repair_on_amd, check_host=preflight):
     source = I["canonical_dir"](source)
     intake, wiki_run, operator, work = map(PREP["private_dir"], (intake, wiki_run, operator, work))
@@ -191,6 +191,7 @@ def build(source, intake, wiki_run, operator, work, timeouts, *, hardlink=False,
             and not any(a == b or a in b.parents or b in a.parents
                         for a, b in ((intake, work), (operator, work), (intake, operator))),
             "expected distinct AMD intake, operator inputs and owned build root")
+    require(hardlink, "AMD local assembly must link payload files; copying is not permitted")
     require((resume_work is None and handoff_sha256 is None)
             or (hardlink and resume_work is not None and isinstance(handoff_sha256, str)
                 and I["HASH"].fullmatch(handoff_sha256)),
@@ -249,7 +250,8 @@ def main():
         parser.add_argument("--" + name, type=Path, required=True)
     for scope in ("basic", "full"):
         parser.add_argument(f"--{scope}-timeout-seconds", type=int, required=True)
-    parser.add_argument("--hardlink-payload", action="store_true", help="Link payload files; never fall back to copying")
+    parser.add_argument("--hardlink-payload", action="store_true", default=True,
+                        help="Link payload files by default; never fall back to copying")
     parser.add_argument("--resume-work", type=Path, help="Reuse a reviewed handoff from a failed staging attempt")
     parser.add_argument("--handoff-sha256", help="Independently reviewed SHA-256 of the prior prepared/handoff.json")
     args = parser.parse_args()

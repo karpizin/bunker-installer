@@ -50,6 +50,7 @@ class TestPayloadStaging(unittest.TestCase):
         for pin in self.pins:
             path = self.media / result["assets"][pin["role"]]
             self.assertEqual(path.read_bytes(), (self.source / pin["source"]).read_bytes())
+            self.assertTrue(path.samefile(self.source / pin["source"]))
         self.assertEqual([path.name for path in self.media.iterdir()], ["payload"])
 
     def test_source_data_changed_even_after_a_matching_readback(self):
@@ -60,9 +61,9 @@ class TestPayloadStaging(unittest.TestCase):
 
     def test_hardlink_stages_same_inode_without_writing_payload_bytes(self):
         verify = S["INSTALL"]["verify_asset"]
-        with patch.dict(S["INSTALL"], verify_asset=Mock(wraps=verify)), patch("builtins.print"):
+        with patch.dict(S["INSTALL"]["link_verified_payload"].__globals__, verify_asset=Mock(wraps=verify)), patch("builtins.print"):
             result = self.stage(hardlink=True)
-            calls = S["INSTALL"]["verify_asset"].call_args_list
+            calls = S["INSTALL"]["link_verified_payload"].__globals__["verify_asset"].call_args_list
         self.assertEqual(result["staging_mode"], "hardlink")
         self.assertEqual(len(calls), len(self.pins))
         self.assertTrue(all(call.args[0] == self.media and len(call.args) == 2 for call in calls))
@@ -100,11 +101,16 @@ class TestPayloadStaging(unittest.TestCase):
 
     def test_actual_no_space_does_not_return_a_staging_receipt(self):
         failing_write = Mock(side_effect=OSError(errno.ENOSPC, "No space left"))
-        with patch.dict(S["INSTALL"], verify_asset=failing_write):
+        with patch.dict(S["INSTALL"]["link_verified_payload"].__globals__, verify_asset=failing_write):
             with self.assertRaises(OSError) as error:
                 self.stage()
         self.assertEqual(error.exception.errno, errno.ENOSPC)
         self.assertTrue((self.media / "payload").exists())
+
+    def test_explicit_copy_refuses_same_filesystem_before_staging(self):
+        with self.assertRaisesRegex(ValueError, "copying local inputs"):
+            self.stage(hardlink=False)
+        self.assertEqual(list(self.media.iterdir()), [])
 
     def test_refuses_missing_or_substituted_protocolist_input_before_copy(self):
         role = "protocolist-whisper-vad"

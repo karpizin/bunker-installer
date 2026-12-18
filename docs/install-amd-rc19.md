@@ -27,9 +27,10 @@ name or the hash computed by the manifest builder is not release provenance.
 Do not substitute a Mac executable, an earlier AMD module image, `latest`,
 or a working data directory for a release payload.
 
-On the AMD producer, `stage-amd-rc19-payload.py` copies the exact input
-bindings into a new private `payload/` tree and checks SHA-256 during the
-copy. To add newly admitted roles to an unsigned tree, pass
+On the AMD producer, `stage-amd-rc19-payload.py` links the exact input
+bindings into a new private `payload/` tree by default and checks SHA-256
+through each staged path. Explicit `--copy-from-media` permits copying
+only from a different filesystem. To add newly admitted roles to an unsigned tree, pass
 `--previous-receipt` and a new `--receipt`; existing files are not replaced.
 Run an independent readback against the original input pins in either case. This
 only stages the data: it does not produce a service plan, signed kit or
@@ -86,9 +87,16 @@ no trust-key replacement flag, older-release fallback, or network download.
 On the Ryzen AI Max+ 395, use `prepare` with the same arguments plus a fresh
 `--state-dir`, under an owned directory outside the media. Use distinct
 locations for Basic and Full. This verifies selected payloads before creating
-the state, copies and re-hashes the files, then writes
+the state, hardlinks owner-controlled inputs on the same filesystem and
+re-hashes the selected files through their new paths, then writes
 `prepared-amd395-rc19.json` last. If the filesystem refuses a write, preserve
 the actual error and partial state; do not mark the preparation successful.
+The signed payload is immutable input shared with the medium: never change
+its content, modes or ownership through either path. Writable service state
+and executable copies needing different modes remain isolated. A different
+filesystem requires explicit `--copy-from-media` for removable-media
+installation. The flag never forces a same-filesystem copy, and a
+failed hardlink never falls back to copying.
 An identical prepared state can be checked again without copying. A
 changed selection, partial state, or extra files are refused; preserve
 the initial failure and choose a new state for a later authorized retry.
