@@ -12,6 +12,7 @@ import json
 import os
 from pathlib import Path
 import platform
+import re
 import runpy
 import shutil
 import stat
@@ -19,6 +20,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+from urllib.parse import urlsplit
 
 
 T = runpy.run_path(str(Path(__file__).with_name("macos-media-transport.py")))
@@ -26,7 +28,7 @@ require, own_file = T["require"], T["own_file"]
 SCHEMA = "bunker.macos-public-install/v1"
 RELEASE = "v1.2.0"
 CARRIER = "v1.2.0-rc19"
-BASE = "https://github.com/karpizin/bunker-installer/releases/download/" + RELEASE
+BASE = "https://download.aigrid.cc/v1.2.0"
 MANIFEST = "macos-1.2-release.json"
 SIGNATURE = "macos-1.2-release.sig"
 KEY = "bunker-product-release-2026.pem"
@@ -63,9 +65,22 @@ def check_file(path, expected):
             "asset differs from its signed size or SHA-256")
 
 
+def asset_base(value):
+    require(re.fullmatch(r"https://[a-zA-Z0-9.-]+(?::[0-9]{1,5})?(?:/[a-zA-Z0-9_.~/-]*)?", value),
+            "assets URL must be HTTPS without credentials, query, or fragment")
+    url = urlsplit(value)
+    path = url.path.rstrip("/")
+    require(url.port != 0 and not url.path.startswith("//")
+            and (not path or all(part not in ("", ".", "..") for part in path[1:].split("/"))),
+            "invalid assets URL port or path")
+    return value.rstrip("/")
+
+
 class Assets:
-    def __init__(self, local=None):
+    def __init__(self, local=None, *, url=None):
+        require(local is None or url is None, "choose a local directory or an assets URL")
         self.local = local
+        self.base = BASE if url is None else asset_base(url)
 
     @contextmanager
     def open(self, name, limit, expected=None):
@@ -85,7 +100,7 @@ class Assets:
                 ["/usr/bin/curl", "-q", "--fail", "--silent", "--show-error", "--location",
                  "--proto", "=https", "--proto-redir", "=https", "--max-redirs", "5",
                  "--connect-timeout", "15", "--max-time", "600", "--max-filesize", str(limit),
-                 "--output", str(file), f"{BASE}/{name}"], capture_output=True, timeout=610)
+                 "--output", str(file), f"{self.base}/{name}"], capture_output=True, timeout=610)
             require(result.returncode == 0, f"could not download release asset: {name} (curl {result.returncode})")
             require(0 < own_file(file).stat().st_size <= limit, "download exceeds its bound")
             if expected:
@@ -289,7 +304,9 @@ def main():
     medium_args = parser.add_mutually_exclusive_group(required=True)
     medium_args.add_argument("--medium", type=Path, help="new private staging directory or a matching cache")
     medium_args.add_argument("--signed-medium", type=Path, help="existing signed local medium; no download or repack")
-    parser.add_argument("--assets", type=Path, help="offline asset directory; default: GitHub release v1.2.0")
+    source = parser.add_mutually_exclusive_group()
+    source.add_argument("--assets", type=Path, help="offline asset directory")
+    source.add_argument("--assets-url", help="HTTPS URL of the signed asset directory; default: download.aigrid.cc")
     parser.add_argument("--owner-media", type=Path, help="separately supplied exact media tree")
     parser.add_argument("--content-variant", choices=MODELS, default="qwen-en")
     parser.add_argument("--state-root", type=Path, help="new installation directory; required unless preparing only")
@@ -302,7 +319,8 @@ def main():
         require(os.geteuid() != 0 and (platform.system(), platform.machine()) == ("Darwin", "arm64"),
                 "run as a non-root user on native Apple Silicon macOS")
         require(args.prepare_only != (args.state_root is not None), "choose --prepare-only or supply --state-root")
-        require(args.signed_medium is None or not (args.assets or args.owner_media or args.prepare_only),
+        require(args.signed_medium is None or not (args.assets or args.assets_url is not None
+                                                   or args.owner_media or args.prepare_only),
                 "--signed-medium cannot be combined with delivery or preparation options")
         medium = (args.signed_medium or args.medium).absolute()
         if args.state_root is not None:
@@ -313,7 +331,8 @@ def main():
         if args.signed_medium is not None:
             entry = local_entry(safe_directory(medium))
         else:
-            entry = prepare(Assets(safe_directory(args.assets) if args.assets else None), medium, args.owner_media)
+            assets = Assets(safe_directory(args.assets) if args.assets else None, url=args.assets_url)
+            entry = prepare(assets, medium, args.owner_media)
         if args.prepare_only:
             print("Signed macOS 1.2 medium verified and prepared; no services were started.")
             return 0

@@ -139,6 +139,23 @@ class MacOS12InstallTest(unittest.TestCase):
         self.assertEqual((self.medium / "media" / OWNER).read_bytes(), OWNER_BYTES)
         self.assertEqual(self.prepare(), entry)
 
+    def test_download_verified_local_cache_can_assemble(self):
+        downloader = runpy.run_path(str(Path(__file__).parents[1] / "download-macos-1.2.py"))
+        self.assets.chmod(0o700)
+        release_sha = hashlib.sha256(T["canonical"](self.outer)).hexdigest()
+        _, envelope = downloader["download"](self.assets, jobs=2, trusted_key=self.pin,
+                                            expected_release=release_sha, stream=io.StringIO())
+        self.assertEqual(len(envelope["files"][FILE]["parts"]), len(self.part_files))
+        entry = self.prepare()
+        self.assertEqual(entry, self.medium / B["ENTRY"])
+        self.assertEqual((self.medium / "media" / FILE).read_bytes(), BYTES)
+
+    def test_download_rejects_wrong_pinned_release(self):
+        downloader = runpy.run_path(str(Path(__file__).parents[1] / "download-macos-1.2.py"))
+        self.assets.chmod(0o700)
+        with self.assertRaisesRegex(downloader["T"]["TransportError"], "expected signed"):
+            downloader["download"](self.assets, trusted_key=self.pin, expected_release="0" * 64, stream=io.StringIO())
+
     def test_owner_media_missing_or_wrong_refuses_before_public_payload(self):
         with self.assertRaisesRegex(T["TransportError"], "requires --owner-media"):
             self.prepare(owner=False)
@@ -197,7 +214,7 @@ class MacOS12InstallTest(unittest.TestCase):
             self.prepare()
         self.assertEqual(staged.read_bytes(), BYTES[::-1])
 
-    def test_github_fetch_uses_fixed_release_https_and_size_limit(self):
+    def test_default_fetch_uses_fixed_release_https_and_size_limit(self):
         def fetch(command, **_):
             self.assertEqual(command[-1], B["BASE"] + "/test.part")
             self.assertEqual(command[command.index("--proto-redir") + 1], "=https")
@@ -209,3 +226,24 @@ class MacOS12InstallTest(unittest.TestCase):
             with B["Assets"]().open("test.part", len(BYTES), B["sum_pin"](BYTES)) as file:
                 self.assertEqual(file.read_bytes(), BYTES)
             self.assertFalse(file.exists())
+
+    def test_external_fetch_keeps_the_signed_digest_check(self):
+        def fetch(command, **_):
+            self.assertEqual(command[-1], "https://download.aigrid.cc/v1.2.0/test.part")
+            self.assertEqual(command[command.index("--proto-redir") + 1], "=https")
+            Path(command[command.index("--output") + 1]).write_bytes(BYTES[::-1])
+            return subprocess.CompletedProcess(command, 0)
+
+        with patch.object(subprocess, "run", side_effect=fetch):
+            source = B["Assets"](url="https://download.aigrid.cc/v1.2.0/")
+            with self.assertRaisesRegex(T["TransportError"], "differs from its signed"):
+                with source.open("test.part", len(BYTES), B["sum_pin"](BYTES)):
+                    self.fail("unverified asset was exposed")
+
+    def test_external_source_rejects_non_https_and_ambiguous_urls(self):
+        for url in ("http://download.aigrid.cc", "https://user@download.aigrid.cc",
+                    "https://download.aigrid.cc/a?b", "https://download.aigrid.cc/a#b",
+                    "https://download.aigrid.cc/a/../b", "https://download.aigrid.cc//a",
+                    "https://download.aigrid.cc/%2e%2e", "https://download.aigrid.cc:0/a"):
+            with self.subTest(url=url), self.assertRaises(T["TransportError"]):
+                B["Assets"](url=url)
