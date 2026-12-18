@@ -96,6 +96,31 @@ the initial failure and choose a new state for a later authorized retry.
 `prepared: true` means verified bytes and selection are staged. It is not
 an installed Basic/Full profile or permission to launch the old platform.
 
+For an isolated Full with the signed medium attached, avoid duplicating its
+immutable payload. Inside the same private mount namespace that will own
+activation and stop, create a fresh mode-0700 state directory owned by the
+non-root operator and a `payload` mount point. The privileged namespace setup
+bind-mounts the verified media's `payload/` at that mount point, then remounts
+the bind read-only (`mount --bind`, followed by `mount -o remount,bind,ro`).
+Do not perform these mounts in the host mount namespace. Drop privileges to
+the operator before running:
+
+```sh
+python3 -B install-amd-rc19.py prepare --media-root "$MEDIA" \
+  --manifest-sha256 "$REVIEWED_SHA" --scope full --model gemma-4-e4b-it-q6-k \
+  --state-dir "$FULL_PREPARED" --reuse-readonly-payload
+```
+
+This verifies the complete signed selection and matching source inodes, then
+writes only the trust controls and receipt (`payload_mode: readonly-bind`).
+Replay uses the same flag and refuses changed or writable payload mounts,
+missing/extra files, or a different selection. Activation rechecks the
+read-only mount and all hashes; Basic and ordinary copy preparation keep
+their existing behavior. Keep the medium and mount alive for the entire
+run; extracted OCI and writable service state remain disjoint. After the
+owned stop, leaving the private mount namespace releases the bind without
+changing the signed medium. A detached bind is not a prepared installation.
+
 ## Native activation handoff
 
 The original v1 envelope remains preparation-only. For RC19 AMD, prefer

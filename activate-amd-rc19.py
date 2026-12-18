@@ -172,8 +172,9 @@ def control(action, state, root, run_id, reviewed_sha, scope, model, *,
         manifest, trust = I["read_trust"](state, reviewed_sha, key_fingerprint=key_fingerprint)
         require(manifest["schema"] == I["ACTIVATION_SCHEMA"], "this kit is verified for preparation only")
         rows = I["selection"](manifest, scope, model)
-        prepared = I["preparation_result"](reviewed_sha, scope, model, rows, True)
-        I["checked_replay"](state, trust, I["TRUST"]["canonical"](prepared), rows)
+        payload_mode = I["receipt_payload_mode"](state, scope)
+        prepared = I["preparation_result"](reviewed_sha, scope, model, rows, True, payload_mode=payload_mode)
+        I["checked_replay"](state, trust, I["TRUST"]["canonical"](prepared), rows, payload_mode=payload_mode)
         identity = {"release": I["RELEASE"], "run_id": run_id, "scope": scope, "model": model,
                     "manifest_sha256": reviewed_sha, "prepared": str(state)}
         policy = manifest["activation"]["profiles"][scope]

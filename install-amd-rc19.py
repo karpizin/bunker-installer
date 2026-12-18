@@ -35,6 +35,7 @@ MANIFEST = "linux-amd395-rc19-kit.json"
 SIGNATURE = "linux-amd395-rc19-kit.sig"
 KEY = "bunker-product-release-2026.pem"
 RECEIPT = "prepared-amd395-rc19.json"
+READONLY_PAYLOAD = "readonly-bind"
 TRUST_FILES = {MANIFEST: 4 << 20, SIGNATURE: 8192, KEY: 16384}
 MODELS = frozenset(("gemma-4-e4b-it-q6-k", "gemma-4-31b-it-q6-k",
                     "qwen3.6-27b-ud-iq3-xxs-mtp", "qwen3.6-35b-a3b-mtp-ud-q5-k-m"))
@@ -229,10 +230,40 @@ def check_host():
                 if line.startswith("model name")), "prepare requires Ryzen AI Max+ 395")
 
 
-def checked_replay(state, files, receipt, rows):
+def require_readonly_payload(state, rows, media=None):
+    payload = canonical_dir(state / "payload")
+    require(os.statvfs(payload).f_flag & os.ST_RDONLY, "prepared payload must be mounted read-only")
+    selected = {row["path"] for row in rows}
+    observed = set()
+    for path in payload.rglob("*"):
+        require(not path.is_symlink() and (path.is_dir() or path.is_file()), "unexpected read-only payload entry")
+        require(os.statvfs(path).f_flag & os.ST_RDONLY, "prepared payload contains a writable mount")
+        if path.is_file():
+            relative = path.relative_to(state).as_posix()
+            observed.add(relative)
+            if media is not None:
+                with regular_file(media, relative) as source, regular_file(state, relative) as mounted:
+                    require(os.path.samestat(os.fstat(source.fileno()), os.fstat(mounted.fileno())),
+                            f"prepared payload is not the signed media inode: {relative}")
+    require(observed == selected, "read-only payload is incomplete or contains unselected files")
+
+
+def receipt_payload_mode(state, scope):
+    with regular_file(state, RECEIPT) as stream:
+        record = json.loads(stream.read(4 << 20))
+    require(type(record) is dict, "invalid preparation receipt")
+    mode = record.get("payload_mode")
+    require("payload_mode" not in record or (scope == "full" and mode == READONLY_PAYLOAD),
+            "invalid prepared payload mode")
+    return mode
+
+
+def checked_replay(state, files, receipt, rows, *, payload_mode=None):
     canonical_dir(state)
     info = state.stat()
     require(info.st_uid == os.geteuid() and stat.S_IMODE(info.st_mode) == 0o700, "prepared state must be private")
+    if payload_mode == READONLY_PAYLOAD:
+        require_readonly_payload(state, rows)
     expected = {**files, RECEIPT: receipt}
     selected = {row["path"] for row in rows}
     observed = set()
@@ -256,31 +287,43 @@ def sync_directory(path):
         os.close(descriptor)
 
 
-def prepare(media, state, files, verify, rows):
+def prepare(media, state, files, verify, rows, *, payload_mode=None):
     check_host()
     state = state.absolute()
     parent = canonical_dir(state.parent)
     info = parent.stat()
     require(info.st_uid == os.geteuid() and not info.st_mode & 0o022, "state parent must be owned and protected")
     require(not state.is_relative_to(media) and not state.is_symlink(), "state must be outside signed media")
-    if state.exists():
-        checked_replay(state, files, verify, rows)
-        return
-    state.mkdir(mode=0o700)
-    for row in rows:
-        target = state / row["path"]
-        target.parent.mkdir(parents=True, exist_ok=True)
-        with target.open("xb") as output:
-            verify_asset(media, row, output)
-            output.flush()
-            os.fsync(output.fileno())
+    if payload_mode == READONLY_PAYLOAD:
+        canonical_dir(state)
+        require(state.stat().st_uid == os.geteuid() and stat.S_IMODE(state.stat().st_mode) == 0o700,
+                "prepared state must be private")
+        require_readonly_payload(state, rows, media)
+        if os.path.lexists(state / RECEIPT):
+            checked_replay(state, files, verify, rows, payload_mode=payload_mode)
+            return
+        require({path.name for path in state.iterdir()} == {"payload"},
+                "read-only preparation requires only a pre-mounted payload directory")
+    else:
+        if state.exists():
+            checked_replay(state, files, verify, rows)
+            return
+        state.mkdir(mode=0o700)
+        for row in rows:
+            target = state / row["path"]
+            target.parent.mkdir(parents=True, exist_ok=True)
+            with target.open("xb") as output:
+                verify_asset(media, row, output)
+                output.flush()
+                os.fsync(output.fileno())
     for name, raw in files.items():
         with (state / name).open("xb") as output:
             output.write(raw)
             output.flush()
             os.fsync(output.fileno())
-    for directory, _, _ in os.walk(state, topdown=False):
-        sync_directory(directory)
+    if payload_mode != READONLY_PAYLOAD:
+        for directory, _, _ in os.walk(state, topdown=False):
+            sync_directory(directory)
     fd, pending = tempfile.mkstemp(prefix=".prepared-", dir=state)
     with os.fdopen(fd, "wb") as output:
         output.write(verify)
@@ -291,23 +334,29 @@ def prepare(media, state, files, verify, rows):
     sync_directory(parent)
 
 
-def preparation_result(reviewed_sha, scope, model, rows, prepared):
-    return {"release": RELEASE, "target": TARGET, "scope": scope, "model": model,
+def preparation_result(reviewed_sha, scope, model, rows, prepared, *, payload_mode=None):
+    result = {"release": RELEASE, "target": TARGET, "scope": scope, "model": model,
             "manifest_sha256": reviewed_sha, "source_lock_sha256": SOURCE_LOCK,
             "verified_asset_count": len(rows), "verified_bytes": sum(row["size_bytes"] for row in rows),
             "prepared": prepared, "activated": False}
+    if payload_mode is not None:
+        require(prepared and scope == "full" and payload_mode == READONLY_PAYLOAD, "invalid prepared payload mode")
+        result["payload_mode"] = payload_mode
+    return result
 
 
-def run(action, media, reviewed_sha, scope, model, state=None, *, key_fingerprint=PRODUCT_KEY):
+def run(action, media, reviewed_sha, scope, model, state=None, *, key_fingerprint=PRODUCT_KEY, payload_mode=None):
+    require(payload_mode is None or (action == "prepare" and scope == "full" and payload_mode == READONLY_PAYLOAD),
+            "read-only payload reuse is only supported for Full preparation")
     media = canonical_dir(media)
     manifest, files = read_trust(media, reviewed_sha, key_fingerprint=key_fingerprint)
     rows = selection(manifest, scope, model)
     for row in rows:
         verify_asset(media, row)
-    result = preparation_result(reviewed_sha, scope, model, rows, action == "prepare")
+    result = preparation_result(reviewed_sha, scope, model, rows, action == "prepare", payload_mode=payload_mode)
     if action == "prepare":
         require(state is not None, "prepare requires a new state directory")
-        prepare(media, state, files, TRUST["canonical"](result), rows)
+        prepare(media, state, files, TRUST["canonical"](result), rows, payload_mode=payload_mode)
     return result
 
 
@@ -319,12 +368,13 @@ def main():
     parser.add_argument("--scope", required=True, choices=("basic", "full"))
     parser.add_argument("--model", required=True, choices=sorted(MODELS))
     parser.add_argument("--state-dir", type=Path)
+    parser.add_argument("--reuse-readonly-payload", action="store_true", help="prepare Full using a pre-mounted read-only payload bind")
     args = parser.parse_args()
     if (args.action == "prepare") != (args.state_dir is not None):
         parser.error("--state-dir is required only for prepare")
     try:
         print(json.dumps(run(args.action, args.media_root, args.manifest_sha256, args.scope, args.model,
-                             args.state_dir), sort_keys=True))
+                             args.state_dir, payload_mode=READONLY_PAYLOAD if args.reuse_readonly_payload else None), sort_keys=True))
     except (OSError, ValueError, subprocess.SubprocessError) as err:
         parser.exit(2, f"AMD RC19 installation refused: {err}\n")
 
