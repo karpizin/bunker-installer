@@ -377,10 +377,16 @@ its CPython 3.14 archive with `stage-rc19-coder-amd64.py --python-minor 14`.
 The shared Ubuntu prerequisites must include `python3.14-venv` and its offline
 closure. The driver installs only the signed wheels into a private environment.
 Use `module-coder` after Vulkan with an empty `argv` and `env`, the signed
-job manifest and config digests, the archive expansion size, the synthetic
-`workspace_user` and `/health/ready`. Vulkan must advertise
-`--alias @selected-model`; the Full Gateway follows Coder, with
-`BUNKER_CODER_URL=@url:module-coder` and `BUNKER_MODULES_DIR=@state:modules`.
+job manifest and config digests, the archive expansion size,
+`workspace_user=@installed-owner` and `/health/ready`. Vulkan must advertise
+`--alias @selected-model --host @vulkan-host`; the native server listens on
+both the owned run-local Unix socket and the existing loopback TCP port.
+The Full Gateway follows Coder, with `BUNKER_CODER_URL=@url:module-coder`,
+`BUNKER_MODULES_DIR=@state:modules`, `BUNKER_LOCAL_LLM_SOCKET=@vulkan-socket`,
+the disabled HTTP fallback `LLM_URL=http://127.0.0.1:1`, and
+`BUNKER_BOOTSTRAP_USER_ID=@installed-owner`. As on Apple, the driver reserves
+one fresh `usr_` owner ID and uses it for both the Gateway bootstrap owner
+and Coder workspace ACL. Basic keeps its existing TCP-only binding.
 The driver registers the pinned module manifest, generates run-local
 credentials and shares its derived Coder key with the API and worker only.
 Coder jobs use a separate rootless Podman store, the digest-pinned image
@@ -393,7 +399,7 @@ Full Protocolist uses `protocolist_service()` for two rows backed by the
 same reviewed `module-protocolist` AMD64 carrier (UID/GID 999).
 `module-protocolist` starts the API with a signed loopback port and
 verifies audio/`whisper-gigaam` readiness. The Gateway follows the API
-and Vulkan with `LLM_URL=@url:vulkan` and
+and Vulkan with the same private local inference socket and
 `DEFAULT_AGENT_MODEL=@selected-model`; `protocolist-worker` follows
 the API and Gateway, has no listening port, and proves its own container
 heartbeat. Both containers use one owned data mount and the 11 signed,

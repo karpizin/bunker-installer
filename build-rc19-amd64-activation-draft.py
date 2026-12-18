@@ -72,7 +72,7 @@ def profiles(inputs, assets, ids):
         wiki = D["wiki_bindings"](assets, ids[scope], scope)
         rows = [
             row("vulkan", "/health", argv=["--model", "@model:0", "--offline", "--alias", "@selected-model",
-                "--host", "127.0.0.1", "--port", "@port", "--device", "Vulkan0", "--gpu-layers", "999",
+                "--host", "@vulkan-host" if full else "127.0.0.1", "--port", "@port", "--device", "Vulkan0", "--gpu-layers", "999",
                 "--ctx-size", str(D["PROTOCOLIST_CONTEXT"]) if full else "4096", "--parallel", "1",
                 "--threads", "4", "--batch-size", "256", "--ubatch-size", "256", "--no-webui"]) |
             {"expand_bytes": EXPANSION["vulkan"]},
@@ -110,7 +110,7 @@ def profiles(inputs, assets, ids):
                 {"expand_bytes": sum(D["ROUTE_MEMBERS"].values())},
                 D["geo_service"](PORT["module-geo"], image("module-geo"), D["GEO_EXPANDED_BYTES"]),
                 row("module-coder", "/health/ready", after=["vulkan"]) |
-                {"workspace_user": "rc19-coder", "expand_bytes": EXPANSION["module-coder"],
+                {"workspace_user": "@installed-owner", "expand_bytes": EXPANSION["module-coder"],
                  "coder_job_manifest": D["CODER_JOB_MANIFEST"], "coder_job_config": image("coder-job")},
                 D["archivarius_service"](PORT["module-archivarius"], 18101, image("module-archivarius")),
                 D["dataclerk_service"](PORT["module-dataclerk"], 18102, image("module-dataclerk")),
@@ -125,7 +125,9 @@ def profiles(inputs, assets, ids):
                 D["protocolist_service"](D["PROTOCOLIST_API"], PORT[D["PROTOCOLIST_API"]]),
             ]
             gateway_env |= D["WIKI_E5_ENV"] | {"BUNKER_CODER_URL": "@url:module-coder",
-                        "BUNKER_INSTALLED_CODER_TOOL_ENABLED": "true", "BUNKER_MODULES_DIR": "@state:modules"}
+                        "BUNKER_INSTALLED_CODER_TOOL_ENABLED": "true", "BUNKER_MODULES_DIR": "@state:modules",
+                        "LLM_URL": "http://127.0.0.1:1", "BUNKER_LOCAL_LLM_SOCKET": "@vulkan-socket",
+                        "BUNKER_BOOTSTRAP_USER_ID": "@installed-owner"}
             gateway_after += [D["WIKI_E5_ROLE"], D["WIKI_WORKER"], D["CODER"], D["MEMORY"], D["MEMORY_WORKER"],
                               D["OPENCLAW"], *(svc for svc, _, _ in D["STOCK_GATEWAY_ROUTES"].values())]
         rows += [row("gateway", "/health/ready", after=gateway_after, env=gateway_env),

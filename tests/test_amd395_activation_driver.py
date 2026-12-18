@@ -160,9 +160,9 @@ def fixture():
             if name == "vulkan":
                 row["argv"] = ["--model", "@model:0"]
                 if scope == "full":
-                    row["argv"] += ["--alias", "@selected-model", "--ctx-size", "20992", "--parallel", "1"]
+                    row["argv"] += ["--alias", "@selected-model", "--ctx-size", "20992", "--host", "@vulkan-host", "--parallel", "1"]
             if name == D["CODER"]:
-                row.update(after=["vulkan"], probe="/health/ready", expand_bytes=1024, workspace_user="rc19-coder",
+                row.update(after=["vulkan"], probe="/health/ready", expand_bytes=1024, workspace_user="@installed-owner",
                            coder_job_manifest=D["CODER_JOB_MANIFEST"], coder_job_config=IMAGE)
             elif name not in D["NATIVE"]:
                 row.update(image=IMAGE, mounts=[], entrypoint=None, uid=1000, gid=1000)
@@ -170,7 +170,10 @@ def fixture():
                 row.update(after=[D["CODER"], D["WIKI_E5_ROLE"], D["MEMORY"], D["MEMORY_WORKER"], D["OPENCLAW"],
                                   "vulkan", *(service for service, _, _ in D["STOCK_GATEWAY_ROUTES"].values())],
                            env=D["WIKI_E5_ENV"] | {"BUNKER_CODER_URL": "@url:module-coder",
-                                                  "LLM_URL": "@url:vulkan",
+                                                  "LLM_URL": "http://127.0.0.1:1",
+                                                  "BUNKER_LOCAL_LLM_SOCKET": "@vulkan-socket",
+                                                  "BUNKER_BOOTSTRAP_USER_ID": "@installed-owner",
+                                                  "BUNKER_INSTALLED_CODER_TOOL_ENABLED": "true",
                                                   "DEFAULT_AGENT_MODEL": "@selected-model",
                                                   "BUNKER_MODULE_RUNTIME_ENABLED": "true",
                                                   "BUNKER_MODULES_DIR": "@state:modules"})
@@ -718,6 +721,19 @@ class TestServicePlan(unittest.TestCase):
         with patch.dict(gateway["env"], {"LLM_URL": "http://other-runtime.invalid"}):
             with self.assertRaisesRegex(ValueError, "owned selected Vulkan"):
                 D["validate_plan"](plan, manifest, "full", GEMMA)
+        for key, value in (("BUNKER_LOCAL_LLM_SOCKET", "/tmp/foreign.sock"),
+                           ("BUNKER_BOOTSTRAP_USER_ID", "usr_" + "0" * 32),
+                           ("BUNKER_INSTALLED_CODER_TOOL_ENABLED", "false")):
+            with self.subTest(key=key), patch.dict(gateway["env"], {key: value}):
+                with self.assertRaisesRegex(ValueError, "owned selected Vulkan"):
+                    D["validate_plan"](plan, manifest, "full", GEMMA)
+        with patch.dict(vulkan, {"argv": ["127.0.0.1" if v == "@vulkan-host" else v for v in vulkan["argv"]]}):
+            with self.assertRaisesRegex(ValueError, "advertise the accepted model"):
+                D["validate_plan"](plan, manifest, "full", GEMMA)
+        coder = next(row for row in rows if row["id"] == D["CODER"])
+        with patch.dict(coder, {"workspace_user": "rc19-coder"}):
+            with self.assertRaisesRegex(ValueError, "installed workspace owner"):
+                D["validate_plan"](plan, manifest, "full", GEMMA)
         for argv in ([*vulkan["argv"], "-c", "8192"], [*vulkan["argv"][:-1], "2"],
                      ["8192" if val == "20992" else val for val in vulkan["argv"]]):
             with self.subTest(argv=argv), patch.dict(vulkan, {"argv": argv}):
@@ -1140,9 +1156,9 @@ class TestOwnership(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "loopback-only"):
                 D["namespace"]()
 
-    def driver(self, directory):
+    def driver(self, directory, scope="basic"):
         _, manifest = fixture()
-        return D["Driver"](Path(directory), Path(directory) / "prepared", manifest, {"scope": "basic"}, ["boot", 1, 2])
+        return D["Driver"](Path(directory), Path(directory) / "prepared", manifest, {"scope": scope}, ["boot", 1, 2])
 
     def test_summary_fixture_rejects_swapped_dates(self):
         helper = runpy.run_path(str(ROOT / "check-rc19-dataclerk-wiring.py"))["fixture_summary_facts"]
@@ -1229,7 +1245,7 @@ class TestOwnership(unittest.TestCase):
 
     def test_coder_registers_manifest_and_shares_only_the_derived_key(self):
         with tempfile.TemporaryDirectory() as directory:
-            driver = self.driver(directory)
+            driver = self.driver(directory, "full")
             token = "a" * 64
             driver.module_secret = token
             driver.state["identity"]["model"] = "gemma"
@@ -1241,7 +1257,7 @@ class TestOwnership(unittest.TestCase):
             (driver.root / "logs").mkdir()
             receipt = {"id": name, "kind": "native"}
             driver.state["entries"].append(receipt)
-            row = {"port": 18094, "workspace_user": "rc19-coder", "coder_job_manifest": D["CODER_JOB_MANIFEST"]}
+            row = {"port": 18094, "workspace_user": "@installed-owner", "coder_job_manifest": D["CODER_JOB_MANIFEST"]}
             with patch.object(driver, "spawn", return_value=lambda: True) as spawn, \
                     patch.object(driver, "coder_podman_env", return_value={"DBUS_SESSION_BUS_ADDRESS": "test-bus"}):
                 self.assertTrue(driver.start_coder(row, receipt, {"vulkan": 18081}, None)())
@@ -1251,8 +1267,22 @@ class TestOwnership(unittest.TestCase):
             self.assertNotIn(token, worker_env.values())
             self.assertNotIn("DBUS_SESSION_BUS_ADDRESS", api_env)
             self.assertEqual(api_env["CODER_LISTEN_HOST"], "127.0.0.1")
+            self.assertEqual(json.loads(api_env["CODER_WORKSPACE_ACL_JSON"]), {"rc19-test": [driver.installed_owner]})
+            self.assertRegex(driver.installed_owner, r"^usr_[a-f0-9]{32}$")
             self.assertEqual(worker_env["CODER_LLM_MODEL"], "gemma")
             self.assertEqual((driver.root / "state/gateway/modules/coder/module.yaml").read_text(), "id: coder\n")
+
+    def test_full_socket_and_owner_bindings_are_run_local(self):
+        with tempfile.TemporaryDirectory(dir="/tmp") as directory:
+            driver = self.driver(str(Path(directory).resolve()), "full")
+            host = driver.expand("@vulkan-host", {}, {})
+            endpoint = driver.expand("@vulkan-socket", {}, {})
+            self.assertEqual(host, "127.0.0.1," + endpoint)
+            self.assertEqual(Path(endpoint), driver.root / "state/vulkan/chat.sock")
+            self.assertEqual(driver.expand("@installed-owner", {}, {}), driver.installed_owner)
+            self.assertNotEqual(driver.installed_owner, self.driver(directory, "full").installed_owner)
+            with self.assertRaisesRegex(ValueError, "require Full"):
+                self.driver(directory).expand("@installed-owner", {}, {})
 
     def test_oci_refuses_foreign_owner_and_nonzero_job(self):
         with tempfile.TemporaryDirectory() as directory:

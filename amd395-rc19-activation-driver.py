@@ -627,6 +627,8 @@ def validate_profile(rows, manifest, scope, model):
                                      *UNENROLLED_HEADERS} and value == "@listen")
                         or (name in {ARCHIVARIUS, DATACLERK} and value == "@store-url")
                         or (name in {"vulkan", "gateway", PROTOCOLIST_WORKER} and value == "@selected-model")
+                        or (scope == "full" and name == "vulkan" and value == "@vulkan-host")
+                        or (scope == "full" and name == "gateway" and value in {"@vulkan-socket", "@installed-owner"})
                         or (name == PROTOCOLIST_WORKER and value == "@protocolist-gateway" and "gateway" in seen)
                         or (kind == "state" and name in NATIVE and ID.fullmatch(key)), "unknown or unsafe service value")
         if "expand_bytes" in row:
@@ -636,8 +638,8 @@ def validate_profile(rows, manifest, scope, model):
                     and not args and not env, "Coder requires the signed package and job image, after selected-model Vulkan")
             require(row["coder_job_manifest"] == CODER_JOB_MANIFEST
                     and type(row["coder_job_config"]) is str and DIGEST.fullmatch(row["coder_job_config"])
-                    and type(row["workspace_user"]) is str and ID.fullmatch(row["workspace_user"]),
-                    "invalid Coder OCI identity or test workspace user")
+                    and row["workspace_user"] == "@installed-owner",
+                    "invalid Coder OCI identity or installed workspace owner binding")
         if name == "valhalla":
             require(ROADS in allowed and port == VALHALLA_PORT and probe == "/status"
                     and row["entrypoint"] == "/usr/local/bin/valhalla_service"
@@ -658,10 +660,12 @@ def validate_profile(rows, manifest, scope, model):
                 require({service for service, _, _ in STOCK_GATEWAY_ROUTES.values()} <= set(after),
                         "Full Gateway must follow every registered module")
                 require(OPENCLAW in after, "Full Gateway must follow the owned offline OpenClaw relay")
-                require({PROTOCOLIST_API, "vulkan"} <= set(after) and env.get("LLM_URL") == "@url:vulkan"
+                require({PROTOCOLIST_API, "vulkan"} <= set(after) and env.get("LLM_URL") == "http://127.0.0.1:1"
                         and env.get("DEFAULT_AGENT_MODEL") == "@selected-model"
                         and env.get("BUNKER_INFERENCE_ON_DEMAND", "false") == "false"
-                        and "BUNKER_LOCAL_LLM_SOCKET" not in env,
+                        and env.get("BUNKER_LOCAL_LLM_SOCKET") == "@vulkan-socket"
+                        and env.get("BUNKER_BOOTSTRAP_USER_ID") == "@installed-owner"
+                        and env.get("BUNKER_INSTALLED_CODER_TOOL_ENABLED") == "true",
                         "Full Gateway must route Protocolist to the owned selected Vulkan model")
                 require(REGISTRY_ROLE in allowed and CODER in after and env.get("BUNKER_CODER_URL") == "@url:module-coder"
                         and env.get("BUNKER_MODULE_RUNTIME_ENABLED") == "true"
@@ -673,6 +677,8 @@ def validate_profile(rows, manifest, scope, model):
             else:
                 require(not any(k.startswith("BUNKER_WIKI_MULTILINGUAL_") for k in env),
                         "Basic must not use a Full Wiki generation")
+                require(not {"BUNKER_LOCAL_LLM_SOCKET", "BUNKER_BOOTSTRAP_USER_ID", "BUNKER_INSTALLED_CODER_TOOL_ENABLED"} & env.keys(),
+                        "Basic must not admit installed Coder bindings")
         if name not in NATIVE and name != CODER:
             entrypoint = row["entrypoint"]
             require(type(row["image"]) is str and DIGEST.fullmatch(row["image"]) and type(row["mounts"]) is list,
@@ -769,7 +775,8 @@ def validate_profile(rows, manifest, scope, model):
     require(seen == required, "service coverage mismatch")
     if scope == "full":
         args = next(row["argv"] for row in rows if row["id"] == "vulkan")
-        require(exact_option(args, "--alias", ("-a",), "@selected-model"),
+        require(exact_option(args, "--alias", ("-a",), "@selected-model")
+                and exact_option(args, "--host", (), "@vulkan-host"),
                 "Full Vulkan must advertise the accepted model identity to Coder")
         require(exact_option(args, "--model", ("-m",), "@model:0")
                 and exact_option(args, "--ctx-size", ("-c",), str(PROTOCOLIST_CONTEXT))
@@ -1190,6 +1197,8 @@ class Driver:
         self.state_root = resume_state if resume_state is not None else runtime / "state"
         self.resuming = resume_state is not None
         self.state = {"identity": identity, "namespace": netns, "token": secrets.token_hex(16), "entries": []}
+        self.installed_owner = "usr_" + secrets.token_hex(16) if identity["scope"] == "full" else None
+        self.chat_socket = self.state_root / "vulkan" / "chat.sock"
         self.env = {"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "LC_ALL": "C.UTF-8", "HOME": str(runtime / "home"),
                     "XDG_RUNTIME_DIR": str(runtime / "xdg-run"), "XDG_CONFIG_HOME": str(runtime / "xdg-config"),
                     "XDG_DATA_HOME": str(runtime / "xdg-data"), "TMPDIR": str(runtime / "tmp")}
@@ -1251,6 +1260,13 @@ class Driver:
             return value
         if value == "@selected-model":
             return self.state["identity"]["model"]
+        if value in {"@vulkan-host", "@vulkan-socket", "@installed-owner"}:
+            require(self.installed_owner is not None, "installed inference bindings require Full")
+            if value == "@installed-owner":
+                return self.installed_owner
+            endpoint = str(self.chat_socket)
+            require("," not in endpoint and len(os.fsencode(endpoint)) <= 107, "use a short private Full runtime path for the native model socket")
+            return ("127.0.0.1," + endpoint) if value == "@vulkan-host" else endpoint
         if value == "@protocolist-gateway":
             return f"http://127.0.0.1:{ports['gateway']}" + PROTOCOLIST_COMPLETIONS
         kind, _, key = value[1:].partition(":")
@@ -1515,7 +1531,7 @@ class Driver:
             "BUNKER_MODULE_SIGNING_KEY": base64.urlsafe_b64encode(key).decode("ascii").rstrip("="),
             "CODER_STORAGE_DIR": str(state), "CODER_DATABASE_URL": "sqlite:///" + str(state / "coder.db"),
             "CODER_WORKSPACE_ROOTS_JSON": json.dumps({"rc19-test": str(workspace)}),
-            "CODER_WORKSPACE_ACL_JSON": json.dumps({"rc19-test": [row["workspace_user"]]}),
+            "CODER_WORKSPACE_ACL_JSON": json.dumps({"rc19-test": [self.expand(row["workspace_user"], row, ports)]}),
             "CODER_LISTEN_HOST": "127.0.0.1", "CODER_LISTEN_PORT": str(row["port"]),
             "CODER_SANDBOX_BACKEND": "oci", "CODER_SANDBOX_RUNTIME": "podman",
             "CODER_RUNTIME_PROFILES_JSON": json.dumps({"python-run": profile}),
@@ -1586,6 +1602,24 @@ class Driver:
         if name == "gateway":
             env["QDRANT_API_KEY"] = self.qdrant_key
             if self.state["identity"]["scope"] == "full":
+                owned_state_dir(self.chat_socket.parent)
+                info = self.chat_socket.lstat()
+                require(stat.S_ISSOCK(info.st_mode) and info.st_uid == os.geteuid()
+                        and self.chat_socket.resolve() == self.chat_socket
+                        and env.get("BUNKER_LOCAL_LLM_SOCKET") == str(self.chat_socket)
+                        and env.get("BUNKER_BOOTSTRAP_USER_ID") == self.installed_owner,
+                        "Full Gateway requires the owned native Vulkan socket and Coder bootstrap owner")
+                # Check that the actual Unix listener serves this run's selected model, not just a socket file.
+                with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as conn:
+                    conn.settimeout(min(5, max(1, self.deadline - time.monotonic())))
+                    conn.connect(str(self.chat_socket))
+                    conn.sendall(b"GET /v1/models HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+                    with http.client.HTTPResponse(conn) as reply:
+                        reply.begin()
+                        raw = reply.read(65537)
+                        require(reply.status == 200 and len(raw) <= 65536
+                                and [item["id"] for item in json.loads(raw)["data"]] == [self.state["identity"]["model"]],
+                                "native Vulkan socket does not serve the selected model")
                 env["BUNKER_MODULE_TOKEN_SECRET"] = self.module_secret
                 env["BUNKER_PROTOCOLIST_URL"] = f"http://127.0.0.1:{self.module_registry_ports[PROTOCOLIST_API]}"
                 env["BUNKER_MEMORY_URL"] = f"http://127.0.0.1:{self.module_registry_ports[MEMORY]}"
