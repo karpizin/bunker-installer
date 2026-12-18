@@ -1,14 +1,18 @@
 import hashlib
 import io
+import json
+import os
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 import runpy
 import socket
 import tempfile
+import tarfile
 import threading
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
-from urllib.request import build_opener
+from urllib.request import Request, build_opener
 
 D = runpy.run_path(str(Path(__file__).parents[1] / "download-macos-1.2.py"))
 T = D["T"]
@@ -129,3 +133,64 @@ class DownloadTest(unittest.TestCase):
             D["download"](self.directory, jobs=2, base=self.base, stream=io.StringIO())
         self.assertEqual(self.max_active, 2)
         self.assertTrue(all((self.directory / part["name"]).read_bytes() == BODY for part in parts))
+
+    def test_explicit_source_resumes_without_restarting(self):
+        self.break_once = True
+        progress = D["Progress"]([self.part], self.directory, stream=io.StringIO())
+        D["fetch_part"](self.directory, "", self.part, progress, threading.Event(),
+                        url=self.base + "/test.part", opener=build_opener(),
+                        attempts=3, sleep=lambda _: None)
+        self.assertEqual(self.requests, [("test.part", None),
+                                         ("test.part", f"bytes={D['BLOCK']}-")])
+        self.assertEqual((self.directory / self.part["name"]).read_bytes(), BODY)
+
+    def test_cross_origin_redirect_drops_authorization(self):
+        request = Request("https://registry-1.docker.io/v2/n8nio/n8n/blobs/sha256:abc",
+                          headers={"Authorization": "Bearer private"})
+        redirect = D["SecureRedirect"]()
+        external = redirect.redirect_request(request, None, 302, "Found", {},
+                                             "https://cdn.example.net/blob")
+        self.assertNotIn("authorization", {key.lower() for key in external.headers})
+        same = redirect.redirect_request(request, None, 302, "Found", {},
+                                         "https://registry-1.docker.io/other")
+        self.assertIn("authorization", {key.lower() for key in same.headers})
+        with self.assertRaisesRegex(T["TransportError"], "unsafe download redirect"):
+            redirect.redirect_request(request, None, 302, "Found", {}, "http://cdn.example.net/blob")
+
+    def test_owner_bootstrap_is_exact_and_small(self):
+        archive = Path(__file__).parents[1] / D["BOOTSTRAP"]
+        self.assertEqual(D["B"]["digest"](archive), D["BOOTSTRAP_SHA"])
+        with tarfile.open(archive, "r:gz") as source:
+            pins = {member.name: D["B"]["sum_pin"](source.extractfile(member).read())
+                    for member in source.getmembers()}
+        root = self.directory / "owner"
+        root.mkdir()
+        names = D["load_owner_bootstrap"](root, pins)
+        self.assertEqual(len(names), 6)
+        self.assertTrue(all((root / name).is_file() for name in names))
+        self.assertLess(archive.stat().st_size, 100000)
+
+    def test_official_n8n_layers_match_local_carrier(self):
+        archive = Path(__file__).parents[1] / D["BOOTSTRAP"]
+        with tarfile.open(archive, "r:gz") as source:
+            member = source.getmember(D["N8N"] + "blobs/sha256/e0296904391514048abd4bbb3d72242220b88504fb2731cbbf894e4edbd4ace7")
+            local = json.load(source.extractfile(member))
+        names = [D["N8N"] + "blobs/sha256/" + row["digest"][7:] for row in local["layers"][:-1]]
+        official = {"schemaVersion": 2, "layers": local["layers"][:-1]}
+        reads = iter(({"token": "test"}, official))
+        with patch.dict(D["docker_sources"].__globals__, {"read_json": lambda *a, **k: next(reads)}):
+            sources = D["docker_sources"](local, names)
+        self.assertEqual(len(sources), 11)
+        self.assertTrue(all(url.startswith("https://registry-1.docker.io/") for url, _ in sources.values()))
+
+    def test_hugging_face_token_is_hidden_or_supplied_by_environment(self):
+        globals_ = D["hf_token"].__globals__
+        with patch.dict(globals_["_HF_ACCESS"], {"token": None}), \
+                patch.dict(os.environ, {"HF_TOKEN": "hf_fixture"}):
+            self.assertEqual(D["hf_token"](), "hf_fixture")
+        with patch.dict(globals_["_HF_ACCESS"], {"token": None}), \
+                patch.dict(os.environ, {}, clear=True), \
+                patch.object(globals_["sys"], "stdin", SimpleNamespace(isatty=lambda: True)), \
+                patch.object(globals_["getpass"], "getpass", return_value="hf_prompted") as prompt:
+            self.assertEqual(D["hf_token"](), "hf_prompted")
+            prompt.assert_called_once()

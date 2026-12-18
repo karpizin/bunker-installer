@@ -307,6 +307,8 @@ def main():
     source = parser.add_mutually_exclusive_group()
     source.add_argument("--assets", type=Path, help="offline asset directory")
     source.add_argument("--assets-url", help="HTTPS URL of the signed asset directory; default: download.aigrid.cc")
+    parser.add_argument("--download-cache", type=Path, help="download all signed media before preparing the medium")
+    parser.add_argument("--download-jobs", type=int, default=4, help="parallel downloads (1-8, default 4)")
     parser.add_argument("--owner-media", type=Path, help="separately supplied exact media tree")
     parser.add_argument("--content-variant", choices=MODELS, default="qwen-en")
     parser.add_argument("--state-root", type=Path, help="new installation directory; required unless preparing only")
@@ -314,15 +316,23 @@ def main():
     mode.add_argument("--prepare-only", action="store_true")
     mode.add_argument("--verify-only", action="store_true", help="run the stock offline profile checks without starting services")
     args = parser.parse_args()
+    download_error = None
     try:
         require(sys.version_info >= (3, 9), "Python 3.9 or newer is required")
         require(os.geteuid() != 0 and (platform.system(), platform.machine()) == ("Darwin", "arm64"),
                 "run as a non-root user on native Apple Silicon macOS")
         require(args.prepare_only != (args.state_root is not None), "choose --prepare-only or supply --state-root")
         require(args.signed_medium is None or not (args.assets or args.assets_url is not None
+                                                   or args.download_cache
                                                    or args.owner_media or args.prepare_only),
                 "--signed-medium cannot be combined with delivery or preparation options")
+        require(args.download_cache is None or args.assets is None,
+                "--download-cache and --assets cannot be combined")
         medium = (args.signed_medium or args.medium).absolute()
+        if args.download_cache is not None:
+            cache = args.download_cache.absolute()
+            require(not cache.is_relative_to(medium) and not medium.is_relative_to(cache),
+                    "keep the download cache and assembled medium separate")
         if args.state_root is not None:
             state = args.state_root.absolute()
             safe_directory(state.parent)
@@ -331,6 +341,17 @@ def main():
         if args.signed_medium is not None:
             entry = local_entry(safe_directory(medium))
         else:
+            if args.download_cache is not None:
+                downloader = runpy.run_path(str(Path(__file__).with_name("download-macos-1.2.py")))
+                download_error = downloader["T"]["TransportError"]
+                release, _ = downloader["download"](cache, base=args.assets_url or BASE,
+                                                       jobs=args.download_jobs,
+                                                       include_owner=args.owner_media is None)
+                if args.owner_media is None:
+                    args.owner_media = downloader["acquire_owner_media"](cache, release,
+                                                                         jobs=args.download_jobs)
+                args.assets = cache
+                args.assets_url = None
             assets = Assets(safe_directory(args.assets) if args.assets else None, url=args.assets_url)
             entry = prepare(assets, medium, args.owner_media)
         if args.prepare_only:
@@ -345,7 +366,8 @@ def main():
         os.execve(command[0], command, {"HOME": str(Path.home()), "LC_ALL": "C",
                                       "PATH": "/usr/bin:/bin:/usr/sbin:/sbin"})
     except (OSError, ValueError, KeyError, TypeError, tarfile.TarError, subprocess.SubprocessError) as error:
-        print(f"macOS 1.2 preparation refused: {error if type(error) is T['TransportError'] else type(error).__name__}",
+        safe = type(error) in (T["TransportError"], download_error)
+        print(f"macOS 1.2 preparation refused: {error if safe else type(error).__name__}",
               file=sys.stderr)
         return 2
 

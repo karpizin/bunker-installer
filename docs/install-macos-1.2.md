@@ -1,19 +1,33 @@
 # Bunker AI 1.2 for Apple Silicon
 
-Status: the installer can use an existing signed local medium. Downloading
-requires a signed public release. Private RC19 media and the transport draft
-are not public release assets.
+The installer uses the published signed 1.2-apple release based on RC19. It
+does not rebuild or change the RC19 product, models, or signed media index.
 
-Use `download-macos-1.2.py`, `install-macos-1.2.py` and `macos-media-transport.py` from the same
-trusted installer revision. Run as the logged-in user on native Apple Silicon
+Use `download-macos-1.2.py`, `install-macos-1.2.py`, `macos-media-transport.py`, and
+`owner-bootstrap-macos-1.2.tar.gz` from the same signed installer archive. Run as the logged-in user on native Apple Silicon
 with Python 3.9 or newer. Docker Desktop remains an external requirement
 for the actual Basic or Full installation.
+
+## Hugging Face access for Full media
+
+The five pyannote model files require your own Hugging Face access. Sign in at
+[the model page](https://huggingface.co/pyannote/speaker-diarization-community-1)
+and accept its access conditions, then create a read token at
+[Access Tokens](https://huggingface.co/settings/tokens). A fine-grained read
+token must allow gated-model reads for this model. When the installer asks,
+paste the token into the hidden prompt and press Enter; nothing will appear
+while typing. The installer does not save the token to disk. For an unattended run, supply it in the `HF_TOKEN`
+environment variable. Never put it in a command-line argument, log, or
+shared file. n8n is downloaded anonymously from Docker Hub.
 
 ## Download with progress and resume
 
 The public download directory contains the signed 1.2 controls and 471
-payload parts (about 113 GB total). The models and native payload remain
-the signed RC19 bytes. The separately supplied owner files are not included.
+payload parts. Another 11 exact n8n layers are fetched from Docker Hub and
+five pyannote files from the pinned Hugging Face revision. Six small RC19
+owner files are inside the signed installer archive. All 22 owner files are
+checked against the unchanged signed media index. The total network budget
+is about 113.19 GB from an empty cache.
 
 ~~~sh
 python3 -I -B download-macos-1.2.py \
@@ -21,7 +35,8 @@ python3 -I -B download-macos-1.2.py \
 ~~~
 
 The default is four parallel transfers; choose one to eight with `--jobs`.
-The progress display reports bytes received, verified parts and average
+Before transfer, the downloader prints total and remaining bytes. Separate
+progress displays report bytes received, verified parts and average
 download speed. If interrupted, repeat the same command with the same
 directory. The downloader rechecks completed parts without downloading them
 again and resumes incomplete parts with HTTPS byte-range requests. It
@@ -34,16 +49,28 @@ To also assemble the offline medium without starting services:
 ~~~sh
 python3 -I -B download-macos-1.2.py \
   --assets "$HOME/bunker-1.2-downloads" --jobs 4 \
-  --medium "$HOME/bunker-1.2-media" \
-  --owner-media /path/to/owner-media
+  --medium "$HOME/bunker-1.2-media"
 ~~~
 
 Keep the download cache and assembled medium separate. This mode needs
-space for both (about 226 GB altogether, plus filesystem overhead); the
-actual installation needs additional space. The signed owner media list is
-in `macos-1.2-release.json`. All 22 separately supplied files must match the
-signed media index before complete assembly. Downloading the public files
-alone is possible without them.
+space for both (about 226.4 GB altogether, plus filesystem overhead); the
+actual installation needs additional space. To fetch only the public parts,
+add `--public-only`. To use owner files already obtained separately or from
+offline storage, supply `--owner-media /path/to/owner-media` when assembling.
+
+The installer can perform the same download, with the size warning and
+progress display, before a fresh Basic or Full installation:
+
+~~~sh
+python3 -I -B install-macos-1.2.py full \
+  --download-cache "$HOME/bunker-1.2-downloads" \
+  --medium "$HOME/bunker-1.2-media" \
+  --state-root "$HOME/bunker-1.2-full" \
+  --content-variant qwen-en
+~~~
+
+Replace `full` with `basic` and use a separate new state directory for Basic.
+The complete signed medium is assembled before either profile starts.
 
 After assembly, use the existing signed local medium command below.
 

@@ -7,6 +7,7 @@ import subprocess
 import tarfile
 import tempfile
 import unittest
+import sys
 from unittest.mock import patch
 
 
@@ -101,6 +102,31 @@ class MacOS12InstallTest(unittest.TestCase):
     def prepare(self, *, owner=True):
         return B["prepare"](B["Assets"](self.assets), self.medium, self.owner if owner else None,
                             trusted_key=self.pin)
+
+    def test_installer_download_mode_passes_verified_owner_media_to_preparation(self):
+        globals_ = B["main"].__globals__
+        seen = {}
+        cache = self.assets.parent / "cache"
+        def fake_download(directory, **kwargs):
+            directory.mkdir()
+            seen["download"] = (directory, kwargs)
+            return {"owner_media": {OWNER: False}}, {}
+        def fake_owner(directory, release, **kwargs):
+            seen["owner"] = (directory, release)
+            return self.owner
+        def fake_prepare(assets, medium, owner):
+            seen["prepare"] = (assets.local, medium, owner)
+            return self.medium / B["ENTRY"]
+        argv = ["install-macos-1.2.py", "full", "--download-cache", str(cache),
+                "--medium", str(self.medium), "--prepare-only"]
+        with patch.object(sys, "argv", argv), \
+                patch.object(globals_["runpy"], "run_path",
+                             return_value={"T": T, "download": fake_download,
+                                           "acquire_owner_media": fake_owner}), \
+                patch.dict(globals_, {"prepare": fake_prepare}):
+            self.assertEqual(B["main"](), 0)
+        self.assertEqual(seen["download"][0], cache)
+        self.assertEqual(seen["prepare"], (cache, self.medium, self.owner))
 
     def local_medium(self):
         for name, data in self.control_files.items():

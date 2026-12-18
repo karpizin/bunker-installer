@@ -6,6 +6,8 @@ from __future__ import annotations
 import argparse
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import fcntl
+import getpass
+import hashlib
 import http.client
 import json
 import os
@@ -16,11 +18,12 @@ import ssl
 import stat
 import subprocess
 import sys
+import tarfile
 import tempfile
 import threading
 import time
 from urllib.error import HTTPError, URLError
-from urllib.parse import urlsplit
+from urllib.parse import quote, urlencode, urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 
@@ -38,6 +41,13 @@ BLOCK = 1 << 20
 LOCK = ".bunker-download.lock"
 MAX_JOBS = 8
 RETRYABLE_HTTP = {408, 429, 500, 502, 503, 504}
+BOOTSTRAP = "owner-bootstrap-macos-1.2.tar.gz"
+BOOTSTRAP_SHA = "1f207dfac6097f1b0939cee703da2c36515033f9db9c1dfb39544374ee08fece"
+N8N = "full/oci/docker.n8n.io/n8nio/n8n/"
+PYANNOTE = "full/protocolist/models/pyannote/speaker-diarization-community-1/"
+N8N_CHILD = "554a160f8db8bb0b5f1097dcb5551a66294c388bfbc430443e0c0d7074e8938c"
+PYANNOTE_REVISION = "3533c8cf8e369892e6b79ff1bf80f7b0286a54ee"
+_HF_ACCESS = {"token": None}
 
 
 class Retryable(OSError):
@@ -49,7 +59,14 @@ class SecureRedirect(HTTPRedirectHandler):
         url = urlsplit(newurl)
         require(url.scheme == "https" and url.hostname and not url.username and not url.password,
                 "unsafe download redirect")
-        return super().redirect_request(req, fp, code, msg, headers, newurl)
+        redirected = super().redirect_request(req, fp, code, msg, headers, newurl)
+        old = urlsplit(req.full_url)
+        if (old.scheme, old.hostname, old.port) != (url.scheme, url.hostname, url.port):
+            for fields in (redirected.headers, redirected.unredirected_hdrs):
+                for key in list(fields):
+                    if key.lower() == "authorization":
+                        del fields[key]
+        return redirected
 
 
 def partial_path(directory, name):
@@ -161,17 +178,17 @@ def open_response(opener, request):
         raise Retryable("connection interrupted") from error
 
 
-def transfer_once(opener, base, directory, part, stop, progress):
+def transfer_once(opener, base, directory, part, stop, progress, *, url=None, headers=None):
     name, size = part["name"], part["size_bytes"]
     partial = partial_path(directory, name)
     offset = local_size(partial)
     require(offset <= size, f"oversized partial: {name}")
     if offset == size:
         return
-    headers = {"Accept-Encoding": "identity", "User-Agent": "BunkerAI-1.2-downloader"}
+    headers = {"Accept-Encoding": "identity", "User-Agent": "BunkerAI-1.2-downloader", **(headers or {})}
     if offset:
         headers["Range"] = f"bytes={offset}-"
-    request = Request(f"{base}/{name}", headers=headers)
+    request = Request(url or f"{base}/{name}", headers=headers)
     with open_response(opener, request) as response:
         require(response.status == (206 if offset else 200), f"server did not honor the signed byte range: {name}")
         if offset:
@@ -204,7 +221,8 @@ def transfer_once(opener, base, directory, part, stop, progress):
             os.fsync(output.fileno())
 
 
-def fetch_part(directory, base, part, progress, stop, *, opener=None, attempts=8, sleep=None):
+def fetch_part(directory, base, part, progress, stop, *, opener=None, attempts=8, sleep=None,
+               url=None, headers=None):
     name, size = part["name"], part["size_bytes"]
     target = directory / name
     partial = partial_path(directory, name)
@@ -218,7 +236,7 @@ def fetch_part(directory, base, part, progress, stop, *, opener=None, attempts=8
         if stop.is_set():
             raise Retryable("download cancelled")
         try:
-            transfer_once(opener, base, directory, part, stop, progress)
+            transfer_once(opener, base, directory, part, stop, progress, url=url, headers=headers)
             verify_part(partial, part)
             break
         except Retryable as error:
@@ -235,8 +253,157 @@ def fetch_part(directory, base, part, progress, stop, *, opener=None, attempts=8
     progress.update(name, size, verified=True)
 
 
+def signed_owner_index(directory, release):
+    controls = B["load_control"](directory / B["CONTROL"], release["control"])
+    media = json.loads(controls[B["INDEX"]][0], object_pairs_hook=T["unique"])["files"]
+    return {name: media[name] for name in release["owner_media"]}
+
+
+def read_json(opener, request, *, limit, digest=None):
+    with open_response(opener, request) as response:
+        require(response.status == 200, "unexpected source response")
+        raw = response.read(limit + 1)
+    require(0 < len(raw) <= limit, "source metadata exceeds its limit")
+    if digest is not None:
+        require(hashlib.sha256(raw).hexdigest() == digest, "source manifest differs from pinned digest")
+    return json.loads(raw, object_pairs_hook=T["unique"])
+
+
+def hf_token():
+    token = _HF_ACCESS["token"] or os.environ.get("HF_TOKEN")
+    if not token:
+        require(sys.stdin.isatty(), "set HF_TOKEN for non-interactive pyannote downloads")
+        token = getpass.getpass("Hugging Face read token for pyannote (hidden): ")
+    require(type(token) is str and 0 < len(token) < 8192 and "\n" not in token and "\r" not in token,
+            "invalid Hugging Face token")
+    _HF_ACCESS["token"] = token
+    return token
+
+
+def load_owner_bootstrap(owner_root, pins):
+    archive_path = Path(__file__).with_name(BOOTSTRAP)
+    require(B["digest"](archive_path) == BOOTSTRAP_SHA, "owner bootstrap differs from signed installer")
+    names = {N8N + name for name in ("index.json", "oci-layout",
+             "blobs/sha256/e0296904391514048abd4bbb3d72242220b88504fb2731cbbf894e4edbd4ace7",
+             "blobs/sha256/dde1c611c99710432b80d0d66468e12b2e1ceb414dccd392c131fea14fe148c1",
+             "blobs/sha256/29b561ea8fbffe91922a426d7f563a949ca6f57099f3fb4c7734123114855ef3")}
+    names.add(PYANNOTE + ".protocolist-model.json")
+    require(names <= pins.keys(), "owner bootstrap is not covered by the signed release")
+    with tarfile.open(archive_path, "r:gz") as archive:
+        members = archive.getmembers()
+        require({member.name for member in members} == names and len(members) == len(names)
+                and all(member.isfile() and member.size == pins[member.name]["size_bytes"] for member in members),
+                "owner bootstrap has unexpected contents")
+        for member in members:
+            source = archive.extractfile(member)
+            require(source is not None, "owner bootstrap member is unreadable")
+            data = source.read(member.size + 1)
+            require(len(data) == member.size, "owner bootstrap member was truncated")
+            target = B["file_target"](owner_root, member.name)
+            B["seal"](target, pins[member.name], False, lambda output, data=data: output.write(data))
+    return names
+
+
+def docker_sources(local_manifest, missing):
+    opener = build_opener(SecureRedirect())
+    token_url = "https://auth.docker.io/token?" + urlencode({
+        "service": "registry.docker.io", "scope": "repository:n8nio/n8n:pull"})
+    token = read_json(opener, Request(token_url), limit=65536)["token"]
+    require(type(token) is str and 0 < len(token) < 8192, "invalid Docker Hub token")
+    headers = {"Authorization": "Bearer " + token,
+               "Accept": "application/vnd.oci.image.manifest.v1+json"}
+    registry = "https://registry-1.docker.io/v2/n8nio/n8n"
+    official = read_json(opener, Request(f"{registry}/manifests/sha256:{N8N_CHILD}", headers=headers),
+                         limit=131072, digest=N8N_CHILD)
+    local_layers = local_manifest["layers"]
+    require(official["schemaVersion"] == 2 and len(local_layers) == len(official["layers"]) + 1
+            and [(row["digest"], row["size"]) for row in local_layers[:-1]]
+            == [(row["digest"], row["size"]) for row in official["layers"]],
+            "official n8n layers do not match the signed RC19 image")
+    descriptors = {row["digest"][7:]: row["size"] for row in official["layers"]}
+    require(all(name.removeprefix(N8N + "blobs/sha256/") in descriptors for name in missing),
+            "n8n owner file is not in the pinned official image")
+    return {name: (f"{registry}/blobs/sha256:{name.removeprefix(N8N + 'blobs/sha256/')}", headers)
+            for name in missing}
+
+
+def acquire_owner_media(directory, release, *, jobs=4, stream=None):
+    pins = signed_owner_index(directory, release)
+    require(len(pins) == 22 and all(name.startswith((N8N, PYANNOTE)) for name in pins),
+            "unexpected owner media in the signed release")
+    owner_root = directory / "owner-media"
+    owner_root.mkdir(mode=0o700, exist_ok=True)
+    B["safe_directory"](owner_root)
+    boot = load_owner_bootstrap(owner_root, pins)
+    model = json.loads((owner_root / PYANNOTE / ".protocolist-model.json").read_bytes(),
+                       object_pairs_hook=T["unique"])
+    require(model["model_id"] == "pyannote/speaker-diarization-community-1"
+            and model["revision"] == PYANNOTE_REVISION, "pyannote revision differs from signed RC19")
+    local_manifest = json.loads((owner_root / N8N / "blobs/sha256/e0296904391514048abd4bbb3d72242220b88504fb2731cbbf894e4edbd4ace7").read_bytes(),
+                                object_pairs_hook=T["unique"])
+    missing = []
+    for name, pin in pins.items():
+        target = B["file_target"](owner_root, name)
+        if target.exists():
+            B["check_file"](target, pin)
+        elif name not in boot:
+            missing.append(name)
+    if not missing:
+        print("Owner media: all 22 files verified locally; no external download needed.", file=stream or sys.stderr)
+        return owner_root
+    n8n_missing = [name for name in missing if name.startswith(N8N)]
+    hf_missing = [name for name in missing if name.startswith(PYANNOTE)]
+    token = hf_token() if hf_missing else None
+    sources = docker_sources(local_manifest, n8n_missing) if n8n_missing else {}
+    if hf_missing:
+        for name in hf_missing:
+            relative = name.removeprefix(PYANNOTE)
+            sources[name] = ("https://huggingface.co/pyannote/speaker-diarization-community-1/resolve/"
+                             + PYANNOTE_REVISION + "/" + quote(relative, safe="/") + "?download=true",
+                             {"Authorization": "Bearer " + token})
+    blob_root = directory / "owner-blobs"
+    blob_root.mkdir(mode=0o700, exist_ok=True)
+    B["safe_directory"](blob_root)
+    blobs = {}
+    for name in missing:
+        pin = pins[name]
+        key = pin["sha256"]
+        source = sources[name]
+        if key in blobs:
+            require(blobs[key][1:] == (pin, source), "conflicting owner blob sources")
+        else:
+            blobs[key] = (name, pin, source)
+    parts = [{"name": key, **pin} for key, (_, pin, _) in blobs.items()]
+    progress = Progress(parts, blob_root, stream=stream)
+    print(f"Owner media: {len(missing)} files, {progress.total / 1e6:.1f} MB; "
+          f"{(progress.total - progress.initial) / 1e6:.1f} MB remain from Docker Hub and Hugging Face.",
+          file=stream or sys.stderr)
+    progress.update(force=True)
+    stop = threading.Event()
+    with ThreadPoolExecutor(max_workers=jobs) as pool:
+        tasks = [pool.submit(fetch_part, blob_root, "", part, progress, stop,
+                             url=blobs[part["name"]][2][0], headers=blobs[part["name"]][2][1])
+                 for part in parts]
+        try:
+            for task in as_completed(tasks):
+                task.result()
+        except BaseException:
+            stop.set()
+            for task in tasks:
+                task.cancel()
+            raise
+    progress.update(force=True)
+    for name in missing:
+        target = B["file_target"](owner_root, name)
+        source = B["own_file"](blob_root / pins[name]["sha256"])
+        if not target.exists():
+            os.link(source, target)
+        B["check_file"](target, pins[name])
+    return owner_root
+
+
 def download(directory, *, base=BASE, jobs=4, trusted_key=T["PRODUCT_KEY"],
-             expected_release=RELEASE_SHA, stream=None):
+             expected_release=RELEASE_SHA, stream=None, include_owner=True):
     require(1 <= jobs <= MAX_JOBS, "choose 1 to 8 download jobs")
     base = B["asset_base"](base)
     directory = directory.absolute()
@@ -254,8 +421,28 @@ def download(directory, *, base=BASE, jobs=4, trusted_key=T["PRODUCT_KEY"],
         parts = [part for row in envelope["files"].values() for part in row["parts"]]
         progress = Progress(parts, directory, stream=stream)
         remaining = progress.total - progress.initial
-        require(shutil.disk_usage(directory).free >= remaining + (16 << 20 if remaining else 0),
-                f"insufficient free space for {remaining} bytes of remaining downloads")
+        owner_total = owner_remaining = 0
+        if include_owner and release.get("owner_media"):
+            pins = signed_owner_index(directory, release)
+            owner_total = sum(pin["size_bytes"] for pin in pins.values())
+            missing_hf = False
+            for name, pin in pins.items():
+                target = directory / "owner-media" / name
+                if target.exists():
+                    B["check_file"](target, pin)
+                else:
+                    owner_remaining += pin["size_bytes"]
+                    missing_hf |= name.startswith(PYANNOTE) and not name.endswith("/.protocolist-model.json")
+        print(f"Planned download: {(progress.total + owner_total) / 1e9:.2f} GB total; "
+              f"{(remaining + owner_remaining) / 1e9:.2f} GB not yet in the verified cache "
+              f"({len(parts)} release parts, {len(release.get('owner_media', {})) if include_owner else 0} owner files).",
+              file=stream or sys.stderr)
+        if include_owner and release.get("owner_media"):
+            if missing_hf:
+                hf_token()
+        require(shutil.disk_usage(directory).free >= remaining + owner_remaining +
+                (16 << 20 if remaining + owner_remaining else 0),
+                f"insufficient free space for {remaining + owner_remaining} bytes of remaining downloads")
         progress.update(force=True)
         stop = threading.Event()
         with ThreadPoolExecutor(max_workers=jobs) as pool:
@@ -280,25 +467,31 @@ def main():
     parser.add_argument("--assets-url", default=BASE, help="HTTPS mirror of the signed release")
     parser.add_argument("--medium", type=Path, help="also assemble the verified offline medium")
     parser.add_argument("--owner-media", type=Path, help="separately supplied media tree for assembly")
+    parser.add_argument("--public-only", action="store_true", help="download only the public release parts")
     args = parser.parse_args()
     try:
         require(sys.version_info >= (3, 9), "Python 3.9 or newer is required")
         require(os.geteuid() != 0, "run as a non-root user")
         require(args.medium is not None or args.owner_media is None, "--owner-media requires --medium")
+        require(not (args.public_only and args.medium), "--public-only cannot assemble a complete medium")
         if args.medium is not None:
             medium, assets = args.medium.absolute(), args.assets.absolute()
             require(not medium.is_relative_to(assets) and not assets.is_relative_to(medium),
                     "keep downloads and assembled medium separate")
-        release, envelope = download(args.assets, base=args.assets_url, jobs=args.jobs)
+        release, envelope = download(args.assets, base=args.assets_url, jobs=args.jobs,
+                                     include_owner=not (args.public_only or args.owner_media))
         print(f"Verified all {sum(len(row['parts']) for row in envelope['files'].values())} parts "
               f"and signed controls for {release['release']}.")
         if args.medium is not None:
-            B["prepare"](B["Assets"](B["safe_directory"](args.assets)), args.medium, args.owner_media)
+            owner = args.owner_media or acquire_owner_media(args.assets, release, jobs=args.jobs)
+            B["prepare"](B["Assets"](B["safe_directory"](args.assets)), args.medium, owner)
             print(f"Verified medium assembled at {args.medium}. No services started.")
+        elif release["owner_media"] and not args.public_only:
+            acquire_owner_media(args.assets, release, jobs=args.jobs)
     except KeyboardInterrupt:
         print("\nInterrupted. Rerun the same command to resume.", file=sys.stderr)
         return 130
-    except (OSError, ValueError, KeyError, TypeError, http.client.HTTPException,
+    except (OSError, ValueError, KeyError, TypeError, tarfile.TarError, http.client.HTTPException,
             subprocess.SubprocessError) as error:
         print(f"Download or assembly stopped: {error}. Verified and partial downloads retained.", file=sys.stderr)
         return 2
