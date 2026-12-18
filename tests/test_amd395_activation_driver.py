@@ -119,6 +119,96 @@ class BasicResumeTests(unittest.TestCase):
             driver.restore_english_wiki({"id": "qdrant"}, lambda: True, restore=False)
 
 
+class FullResumeTests(unittest.TestCase):
+    def test_requires_all_stopped_services_and_original_storage(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp).resolve()
+            old, new = root / "amd-rc19-full-first", root / "amd-rc19-full-next"
+            for path in (old, new, old / "state"):
+                path.mkdir(mode=0o700)
+            state = old / "state"
+            extra = {D["CODER"] + "-worker", D["ARCHIVARIUS_STORE"], D["DATACLERK_STORE"],
+                     D["MEDIA_RELAY"], D["OPENCLAW_RELAY"], D["PROTOCOLIST_FENCE"]}
+            for name in D["FULL"] | {D["ARCHIVARIUS_STORE"], D["DATACLERK_STORE"]}:
+                (state / name).mkdir(mode=0o700)
+            for name in ("gateway/modules", "qdrant/storage", "module-coder/workspace", "module-geo/content", "valhalla/graph"):
+                (state / name).mkdir(mode=0o700)
+            for name in ("gateway/auth-db", "gateway/channels-db", "full-installation.json"):
+                path = state / name
+                path.write_bytes(b"fixture")
+                path.chmod(0o600)
+            identity = {"scope": "full", "run_id": new.name, "model": GEMMA}
+            predecessor = identity | {"run_id": old.name}
+            journal = {"resumed_from": old.name, "state_run_id": old.name}
+            (old / "activation.json").write_text(json.dumps({"identity": predecessor, "phase": "stopped", "first_failure": None}))
+            (old / "resume-child.json").write_text(json.dumps({"identity": identity}))
+            entries = [{"id": name, "stopped": True} for name in sorted(D["FULL"] | extra)]
+            BasicResumeTests.write_driver_state(old, predecessor, entries)
+            (old / "full-storage.json").write_text(json.dumps(D["full_storage_identity"](state)))
+            self.assertEqual(len(entries), 34)
+            self.assertEqual(D["resume_state_root"](new, identity, journal), state)
+            entries[0]["stopped"] = False
+            BasicResumeTests.write_driver_state(old, predecessor, entries)
+            with self.assertRaisesRegex(ValueError, "unverified stopped services"):
+                D["resume_state_root"](new, identity, journal)
+            entries[0]["stopped"] = True
+            BasicResumeTests.write_driver_state(old, predecessor, entries)
+            (state / "gateway/channels-db").rename(state / "gateway/retained-channels-db")
+            path = state / "gateway/channels-db"
+            path.write_bytes(b"different fixture")
+            path.chmod(0o600)
+            with self.assertRaisesRegex(ValueError, "storage differs from its clean stop"):
+                D["resume_state_root"](new, identity, journal)
+
+    def test_persistent_credentials_and_finished_wiki_checkpoint(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp).resolve()
+            old, new = root / "amd-rc19-full-first", root / "amd-rc19-full-next"
+            old.mkdir(mode=0o700)
+            new.mkdir(mode=0o700)
+            state = old / "state"
+            state.mkdir(mode=0o700)
+            _, manifest = fixture()
+            identity = {"scope": "full", "run_id": old.name, "model": GEMMA, "manifest_sha256": "a" * 64}
+            first = D["Driver"](old, root, manifest, identity, (1, 2))
+            first.installation_credentials()
+            resumed = D["Driver"](new, root, manifest, identity | {"run_id": new.name}, (1, 2), resume_state=state)
+            resumed.installation_credentials()
+            for name in ("installed_owner", "module_secret", "qdrant_key", "memory_db_password", "n8n_key", "openclaw_gateway_token"):
+                self.assertEqual(getattr(first, name), getattr(resumed, name))
+            self.assertEqual(resumed.storage_root, old)
+            self.assertEqual(resumed.chat_socket.parent, new / "tmp")
+            self.assertIn(str(old / "oci"), resumed.engine_prefix("oci"))
+            folder = state / "ru"
+            folder.mkdir(mode=0o700)
+            source = SimpleNamespace(language="ru", slug="ru-fixture", digest="b" * 64)
+            generation = D["WIKI_E5_GENERATION"]
+            checkpoint = {"archive_slug": source.slug, "zim_sha256": source.digest,
+                          "collection": "wikipedia_gen_" + generation, "index_generation": generation,
+                          "initial_start_id": 0, "vector_datatype": "float16", "complete": True,
+                          "indexed": 42, "next_entry_id": 100, "total_entries": 100}
+            path = folder / "checkpoint.json"
+            path.write_text(json.dumps(checkpoint))
+            before = path.read_bytes()
+            stock = {"WikiEmbedding": lambda *args: SimpleNamespace(provenance=lambda: {"index_generation": generation})}
+            resumed.qdrant_query = Mock(return_value={"count": 42})
+            result = resumed.retained_wiki_checkpoint({}, source, folder, stock)
+            self.assertEqual(result["points"], 42)
+            self.assertEqual(path.read_bytes(), before)
+            self.assertEqual(resumed.qdrant_query.call_args.args[1], "POST")
+            self.assertTrue(resumed.qdrant_query.call_args.args[2].endswith("/points/count"))
+            resumed.qdrant_query.return_value = {"count": 43}
+            with self.assertRaisesRegex(ValueError, "completed Wiki checkpoint"):
+                resumed.retained_wiki_checkpoint({}, source, folder, stock)
+            checkpoint["complete"] = False
+            checkpoint["next_entry_id"] = 80
+            path.write_text(json.dumps(checkpoint))
+            self.assertIsNone(resumed.retained_wiki_checkpoint({}, source, folder, stock))
+            resumed.state["identity"]["model"] = "foreign"
+            with self.assertRaisesRegex(ValueError, "credentials or selection changed"):
+                resumed.installation_credentials()
+
+
 def fixture():
     plan = {"schema": D["PLAN_SCHEMA"], "profiles": {}}
     manifest = {"profiles": {}, "activation": {"profiles": {}}, "models": {"gemma": ["gemma-file"]}}

@@ -279,7 +279,7 @@ class TestActivateAMDRC19(unittest.TestCase):
         p.start()
         self.addCleanup(p.stop)
 
-    def activate_fixture(self, scope="basic", *, readonly=False):
+    def activate_fixture(self, scope="basic", *, readonly=False, full_services=False):
         f = self.fixture
         driver = b"""import argparse, json, os
 from pathlib import Path
@@ -292,6 +292,8 @@ assert 'BUNKER_FIXTURE_SECRET' not in os.environ
 identity = {'release': 'v1.2.0-rc19', 'prepared': a.prepared, 'run_id': a.run_id, 'scope': a.scope,
             'model': a.model, 'manifest_sha256': a.manifest_sha256}
 services = ['gateway', 'console', 'vulkan', 'kiwix', 'qdrant', 'embeddings', 'wiki-indexer', 'whisper', 'piper']
+if a.scope == 'full':
+    services.extend(FULL_FIXTURE_SERVICES)
 runtime = Path(a.runtime)
 if a.action == 'start':
     (runtime / 'state').mkdir(mode=0o700)
@@ -303,6 +305,7 @@ print(json.dumps({'schema': 'bunker.amd395-activation-driver/v1', 'identity': id
                   'result': 'stopped' if a.action == 'stop' else 'ready',
                   'healthy_services': [] if a.action == 'stop' else services}))
 """
+        driver = driver.replace(b"FULL_FIXTURE_SERVICES", repr(sorted(ACTIVATION["FULL_SERVICES"]) if full_services else []).encode("ascii"))
         (f.media / INSTALL.DRIVER_PATH).write_bytes(driver)
         plan = b"{}"
         (f.media / INSTALL.PLAN_PATH).write_bytes(plan)
@@ -486,10 +489,10 @@ print(json.dumps({'schema': 'bunker.amd395-activation-driver/v1', 'identity': id
         self.assertEqual((original / "activation.json").read_bytes(), before)
         self.assertEqual(marker.read_bytes(), b"fixture chat")
 
-    def test_basic_resume_refuses_full_and_an_unclean_predecessor(self):
+    def test_basic_resume_refuses_cross_scope_and_an_unclean_predecessor(self):
         self.activate_fixture()
         other = "amd-rc19-resumed-basic"
-        with self.assertRaisesRegex(ValueError, "explicit stopped Basic"):
+        with self.assertRaisesRegex(ValueError, "prepared state is incomplete|prepared selection differs"):
             self.control("resume", scope="full", run_id=other, resume_from=self.id)
         self.control("start")
         self.control("stop")
@@ -497,9 +500,28 @@ print(json.dumps({'schema': 'bunker.amd395-activation-driver/v1', 'identity': id
         record = json.loads(journal.read_text())
         record["first_failure"] = "synthetic stop refusal"
         journal.write_text(json.dumps(record))
-        with self.assertRaisesRegex(ValueError, "cleanly stopped Basic"):
+        with self.assertRaisesRegex(ValueError, "cleanly stopped profile"):
             self.control("resume", run_id=other, resume_from=self.id)
         self.assertFalse((journal.parent / "resume-child.json").exists())
+
+    def test_full_resume_reuses_original_storage_and_refuses_a_second_successor(self):
+        self.activate_fixture("full", full_services=True)
+        original = self.runtime / self.id
+        successor = self.runtime / "amd-rc19-full-resumed"
+        for root in (original, successor):
+            root.mkdir(mode=0o700)
+            (root / "xdg-run").mkdir(mode=0o700)
+        self.control("start", scope="full")
+        marker = original / "state/chat"
+        marker.write_bytes(b"fixture chat")
+        inode = marker.stat().st_ino
+        self.control("stop", scope="full")
+        result = self.control("resume", scope="full", run_id=successor.name, resume_from=self.id)
+        self.assertEqual((result["phase"], result["state_run_id"]), ("active", self.id))
+        self.control("stop", scope="full", run_id=successor.name)
+        self.assertEqual((marker.read_bytes(), marker.stat().st_ino), (b"fixture chat", inode))
+        with self.assertRaisesRegex(ValueError, "already has a successor"):
+            self.control("resume", scope="full", run_id="amd-rc19-full-third", resume_from=self.id)
 
     def test_failed_health_preserves_first_failure_until_explicit_stop(self):
         self.activate_fixture()
