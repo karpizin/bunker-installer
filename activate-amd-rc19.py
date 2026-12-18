@@ -145,10 +145,10 @@ def resume_source(root, identity, previous):
     record = read_record(source, "activation.json")
     require(record.get("identity") == identity | {"run_id": previous}
             and record.get("phase") == "stopped" and record.get("first_failure") is None,
-            "resume requires a cleanly stopped Basic with the same installation, model and manifest")
-    require(not os.path.lexists(source / "resume-child.json"), "the previous Basic generation already has a successor")
+            "resume requires a cleanly stopped profile with the same installation, model and manifest")
+    require(not os.path.lexists(source / "resume-child.json"), "the previous generation already has a successor")
     origin = record.get("state_run_id", previous)
-    require(isinstance(origin, str) and RUN_ID.fullmatch(origin), "invalid Basic state generation")
+    require(isinstance(origin, str) and RUN_ID.fullmatch(origin), "invalid state generation")
     private_dir(private_dir(root / origin) / "state")
     return source, origin
 
@@ -157,9 +157,9 @@ def control(action, state, root, run_id, reviewed_sha, scope, model, *,
             key_fingerprint=I["PRODUCT_KEY"], resume_from=None):
     require(action in {"start", "resume", "stop"} and RUN_ID.fullmatch(run_id), "expected a dedicated AMD RC19 run ID")
     require((resume_from is None and action != "resume") or (
-        action == "resume" and scope == "basic" and isinstance(resume_from, str)
+        action == "resume" and scope in {"basic", "full"} and isinstance(resume_from, str)
         and RUN_ID.fullmatch(resume_from) and resume_from != run_id
-    ), "resume requires an explicit stopped Basic run and a new run ID")
+    ), "resume requires an explicit stopped run and a new run ID")
     I["check_host"]()
     state, root = private_dir(state), private_dir(root)
     require(not state.is_relative_to(root) and not root.is_relative_to(state)

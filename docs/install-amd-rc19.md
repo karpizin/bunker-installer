@@ -525,11 +525,31 @@ slot, first failure and private logs; it does not restart automatically or
 release the slot for Full. Keep the driver, prepared state and runtime journal
 unchanged until an explicit stop/recovery can be verified. No cleanup or
 legacy service restart is performed by the coordinator.
-A normal `start` still creates fresh state. For Basic, a kit that includes
-the resume-capable signed driver can use `resume` with a fresh `--run-id`
-and `--resume-from` set to the last cleanly stopped Basic run ID. Keep the
+A normal `start` still creates fresh state. A kit that includes the
+resume-capable signed driver can use `resume` with a fresh `--run-id`
+and `--resume-from` set to the last cleanly stopped run of the same profile. Keep the
 same `--runtime-root`, prepared path, manifest digest, and model. This
 creates new service processes and logs on the original installation state.
 The old run cannot be forked into another successor; a failed old stop or
-changed selection is refused. Full does not support this resume command.
+changed selection is refused.
 Verify that the original account and chat reopen before accepting B05/B06.
+
+For Full, preprovision the new run's private user-manager socket bind just as
+for the first start. The clean-stop receipt binds the original installation
+directories and Gateway databases to their filesystem identities. The
+installation retains its Coder owner, module keys, database credentials and
+n8n encryption key in a private installation record; each run gets new model
+grants, native sockets and logs. Existing OCI image stores and static Geo
+content are reused without loading the signed images and packs again.
+The Podman graph root, run root, temporary directory and Memory network
+configuration remain bound to the original installation. The driver checks
+all four owned OCI stores are inactive and validates the paths recorded in
+their database before declaring a clean stop or accepting a resume.
+The original Qdrant collections are verified instead of restoring the English
+snapshot or creating a new multilingual collection. As in the Apple Wiki
+worker, a completed archive is skipped when its exact provenance count and
+checkpoint agree; a partial archive retains its original checkpoint.
+Do not treat old Full runs without these clean-stop and installation records
+as resume-capable. Verify a same-candidate Full stop and resume with the
+original account, chat, documents, module data, Geo workspace and unchanged
+completed Wiki checkpoints before accepting F20.
