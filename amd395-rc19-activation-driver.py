@@ -47,6 +47,8 @@ MEMORY_DB = "pgvector"
 MEMORY_RUNTIME = "memory-runtime"
 MEMORY_WORKER = "memory-runtime-worker"
 MEMORY_SERVICES = {MEMORY, MEMORY_DB, MEMORY_RUNTIME, MEMORY_WORKER}
+MEMORY_STORE = "memory-oci"
+MEMORY_XDG_RUN = "memory-xdg-run"
 MEDIA_LIBRARY = "module-media-library"
 MEDIA_TRANSPORT = "mediaman-apple-transport"
 MEDIA_TRANSPORT_SHA = "6cbced7f99950f6241de86575584c3d72efaa5028744265889e541f40b0ddf57"
@@ -300,9 +302,9 @@ def private_mount(path, mountinfo):
                                          for field in matches[0])
 
 
-def full_memory_socket(runtime, source, mountinfo, *, fresh):
+def full_memory_socket(runtime, source, mountinfo, *, fresh, xdg_name="xdg-run"):
     uid = os.geteuid()
-    xdg = runtime / "xdg-run"
+    xdg = runtime / xdg_name
     systemd = xdg / "systemd"
     target = systemd / "private"
     for directory, child in ((xdg, systemd), (systemd, target)):
@@ -319,7 +321,9 @@ def full_memory_socket(runtime, source, mountinfo, *, fresh):
 
 def full_mount_identity(runtime, *, fresh):
     source = Path("/run/user") / str(os.getuid()) / "systemd" / "private"
-    full_memory_socket(runtime, source, Path("/proc/self/mountinfo").read_text(), fresh=fresh)
+    mountinfo = Path("/proc/self/mountinfo").read_text()
+    full_memory_socket(runtime, source, mountinfo, fresh=fresh)
+    full_memory_socket(runtime, source, mountinfo, fresh=fresh, xdg_name=MEMORY_XDG_RUN)
     info = Path("/proc/self/ns/mnt").stat()
     return [info.st_dev, info.st_ino]
 
@@ -1196,23 +1200,35 @@ class Driver:
         self.deadline = time.monotonic() + manifest["activation"]["profiles"][identity["scope"]]["timeout_seconds"]
 
     def engine_prefix(self, store):
-        require(store in {"oci", OPENCLAW_STORE} or store in SYSTEMD_OCI_STORES, "unknown private OCI store")
+        require(store in {"oci", OPENCLAW_STORE, MEMORY_STORE} or store in SYSTEMD_OCI_STORES, "unknown private OCI store")
         command = [PODMAN, "--remote=false", "--root", str(self.root / store), "--runroot", str(self.root / (store + "-run")),
                    "--storage-driver=" + ("overlay" if store == OPENCLAW_STORE else "vfs"),
                    "--cgroup-manager=" + ("systemd" if store in SYSTEMD_OCI_STORES else "cgroupfs"),
                    "--events-backend=file"]
         config = self.root / "memory-networks"
-        if store == "oci" and config.is_dir():
+        if store == MEMORY_STORE and config.is_dir():
             command.extend(("--network-config-dir", str(config)))
         return command
 
-    def systemd_podman_env(self):
+    def systemd_podman_env(self, base_env=None):
         manager_bus = Path("/run/user") / str(os.getuid()) / "bus"
         require(manager_bus.resolve() == manager_bus and manager_bus.is_socket()
                 and manager_bus.stat().st_uid == os.getuid(),
                 "isolated Podman requires the current user's systemd bus")
         # Only Podman needs the user manager; the job does not receive this socket.
-        return self.env | {"DBUS_SESSION_BUS_ADDRESS": "unix:path=" + str(manager_bus)}
+        return (self.env if base_env is None else base_env) | {"DBUS_SESSION_BUS_ADDRESS": "unix:path=" + str(manager_bus)}
+
+    def memory_podman_env(self):
+        # A separate XDG runtime gives Memory its own rootless pause and port helpers.
+        return self.env | {key: str(self.root / name) for key, name in (
+            ("HOME", "memory-home"), ("XDG_RUNTIME_DIR", MEMORY_XDG_RUN),
+            ("XDG_CONFIG_HOME", "memory-xdg-config"), ("XDG_DATA_HOME", "memory-xdg-data"),
+            ("TMPDIR", "memory-tmp"))}
+
+    def prepare_memory_store(self):
+        env = self.memory_podman_env()
+        for key in ("HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "TMPDIR"):
+            Path(env[key]).mkdir(mode=0o700)
 
     def coder_podman_env(self):
         return self.systemd_podman_env()
@@ -1220,13 +1236,14 @@ class Driver:
     def engine_env(self, store):
         if store == OPENCLAW_STORE:
             return self.systemd_podman_env() | {"TMPDIR": str(self.root / OPENCLAW_SCRATCH)}
-        env = dict(self.systemd_podman_env() if store in SYSTEMD_OCI_STORES else self.env)
         config = self.root / "memory-containers.conf"
-        if store == "oci" and config.is_file():
-            # Aardvark starts in a user scope even though this store uses cgroupfs.
-            env = self.systemd_podman_env()
-            env["CONTAINERS_CONF_OVERRIDE"] = str(config)
-        return env
+        if store == MEMORY_STORE:
+            env = self.memory_podman_env()
+            if config.is_file():
+                # Aardvark starts in a user scope even though this store uses cgroupfs.
+                env = self.systemd_podman_env(env) | {"CONTAINERS_CONF_OVERRIDE": str(config)}
+            return env
+        return dict(self.systemd_podman_env() if store in SYSTEMD_OCI_STORES else self.env)
 
     def engine(self, *args, allowed=(0,), log=None, stderr_log=None, store="oci", process_env=None, timeout=None):
         require(namespace() == self.netns, "network namespace changed")
@@ -1303,6 +1320,9 @@ class Driver:
         if self.state["identity"]["scope"] == "full":
             self.prepare_module_registry({row["id"]: row["port"] for row in rows})
             self.prepare_openclaw_store()
+            self.prepare_memory_store()
+            require(self.engine("info", "--format", "{{.Host.Security.Rootless}}", store=MEMORY_STORE).stdout.strip() == "true",
+                    "refusing non-rootless Memory OCI engine")
         rootless = self.engine("info", "--format", "{{.Host.Security.Rootless}}")
         require(rootless.stdout.strip() == "true", "refusing non-rootless OCI engine")
         for row in rows:
@@ -1326,6 +1346,8 @@ class Driver:
                 store = "wiki-oci" if name == WIKI_WORKER and row["probe"] == "scheduled" else "oci"
                 if name == OPENCLAW:
                     store = OPENCLAW_STORE
+                elif name in MEMORY_SERVICES:
+                    store = MEMORY_STORE
                 if name not in {WIKI_E5_ROLE, PROTOCOLIST_WORKER, MEMORY_WORKER}:
                     self.load_service_image(name, self.asset(name), row["image"], store=store)
                 info = self.engine("image", "inspect", "--format", "{{.Id}} {{.Os}} {{.Architecture}}", row["image"], store=store)
@@ -1352,8 +1374,8 @@ class Driver:
         self.memory_network = f"rc19-{token}-memory"
         self.memory_db_password = secrets.token_hex(32)
         self.engine("network", "create", "--driver=bridge", "--internal", "--label", f"{OWNER}={token}",
-                    self.memory_network)
-        network, = json.loads(self.engine("network", "inspect", self.memory_network).stdout)
+                    self.memory_network, store=MEMORY_STORE)
+        network, = json.loads(self.engine("network", "inspect", self.memory_network, store=MEMORY_STORE).stdout)
         require(network["name"] == self.memory_network and network["driver"] == "bridge"
                 and network["internal"] is True and network["dns_enabled"] is True
                 and network["labels"].get(OWNER) == token,
@@ -1451,7 +1473,7 @@ class Driver:
         raise ValueError("owned Geo readiness timed out")
 
     def load_service_image(self, name, source, image, *, store="oci"):
-        scratch = self.root / (OPENCLAW_SCRATCH if store == OPENCLAW_STORE else "tmp")
+        scratch = self.root / (OPENCLAW_SCRATCH if store == OPENCLAW_STORE else "memory-tmp" if store == MEMORY_STORE else "tmp")
         with (self.root / "logs" / f"{name}-load.log").open("xb") as log, \
                 local_image_archive(source, name, image, scratch, self.deadline) as local:
             if local != source:
@@ -1639,7 +1661,7 @@ class Driver:
         token = self.state["token"]
         memory = row["id"] in MEMORY_SERVICES
         store = entry.get("store", "oci")
-        require(store == (OPENCLAW_STORE if row["id"] == OPENCLAW else "oci"), "invalid runtime OCI store")
+        require(store == (OPENCLAW_STORE if row["id"] == OPENCLAW else MEMORY_STORE if memory else "oci"), "invalid runtime OCI store")
         network = self.memory_network if memory else "none" if row["id"] == OPENCLAW else "host"
         command = ["run", "--detach", "--name", entry["container"], "--label", f"{OWNER}={token}",
                    "--pull=never", "--network=" + network,
@@ -1768,7 +1790,7 @@ class Driver:
             return self.engine("exec", entry["container"], "/app/.venv/bin/python", "-m",
                                "bunker_protocolist.worker_health", allowed=(0, 1)).returncode == 0
         return self.engine("exec", entry["container"], *MEMORY_PRIVATE_PROBES[row["probe"]],
-                           allowed=(0, 1, 2)).returncode == 0
+                           allowed=(0, 1, 2), store=MEMORY_STORE).returncode == 0
 
     def qdrant_query(self, row, method, path, *, status=200, data=None, authenticated=True, timeout=5):
         require(namespace() == self.netns and time.monotonic() < self.deadline, "Qdrant scope or deadline changed")
@@ -2177,6 +2199,8 @@ class Driver:
             }
             if name == OPENCLAW:
                 entry["store"] = OPENCLAW_STORE
+            elif name in MEMORY_SERVICES:
+                entry["store"] = MEMORY_STORE
             self.state["entries"].append(entry)
             entries[name] = entry
             write_journal(self.root, self.state)

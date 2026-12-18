@@ -472,28 +472,33 @@ class TestServicePlan(unittest.TestCase):
             details = [{"name": network, "driver": "bridge", "internal": True,
                         "dns_enabled": True, "labels": {D["OWNER"]: token}}]
             self.assertNotIn("DBUS_SESSION_BUS_ADDRESS", driver.engine_env("oci"))
+            store = D["MEMORY_STORE"]
             with patch.object(driver, "engine") as podman:
                 podman.return_value.stdout = json.dumps(details)
                 driver.prepare_memory_network()
                 self.assertEqual(podman.call_args_list[0].args,
                                  ("network", "create", "--driver=bridge", "--internal", "--label",
                                   f'{D["OWNER"]}={token}', network))
-            self.assertIn(str(root / "memory-networks"), driver.engine_prefix("oci"))
-            self.assertIn("--cgroup-manager=cgroupfs", driver.engine_prefix("oci"))
+                self.assertEqual(podman.call_args_list[0].kwargs["store"], store)
+            self.assertIn(str(root / "memory-networks"), driver.engine_prefix(store))
+            self.assertNotIn(str(root / "memory-networks"), driver.engine_prefix("oci"))
+            self.assertIn("--cgroup-manager=cgroupfs", driver.engine_prefix(store))
             with patch.object(driver, "systemd_podman_env", return_value={
-                **driver.env, "DBUS_SESSION_BUS_ADDRESS": "unix:path=/run/user/1000/bus",
+                **driver.memory_podman_env(), "DBUS_SESSION_BUS_ADDRESS": "unix:path=/run/user/1000/bus",
             }):
-                environment = driver.engine_env("oci")
+                environment = driver.engine_env(store)
                 self.assertEqual(environment["DBUS_SESSION_BUS_ADDRESS"], "unix:path=/run/user/1000/bus")
                 self.assertEqual(environment["CONTAINERS_CONF_OVERRIDE"], str(root / "memory-containers.conf"))
-                self.assertEqual(environment["XDG_RUNTIME_DIR"], str(root / "xdg-run"))
+                self.assertEqual(environment["XDG_RUNTIME_DIR"], str(root / "memory-xdg-run"))
+                self.assertNotIn("CONTAINERS_CONF_OVERRIDE", driver.engine_env("oci"))
+                self.assertEqual(driver.engine_env("oci")["XDG_RUNTIME_DIR"], str(root / "xdg-run"))
             self.assertNotIn("DBUS_SESSION_BUS_ADDRESS", driver.env)
             roles = (D["MEMORY_DB"], D["MEMORY_RUNTIME"], D["MEMORY_WORKER"], D["MEMORY"])
             with patch.object(driver, "engine") as podman:
                 for role in roles:
                     (root / "state" / role).mkdir(parents=True)
                     row = D["memory_service"](role, 18290)
-                    driver.container(row, {"container": role}, row["argv"], row["env"], None)
+                    driver.container(row, {"container": role, "store": store}, row["argv"], row["env"], None)
             db, api, worker, provider = podman.call_args_list
             db_socket = root / "state" / D["MEMORY_DB"] / "socket"
             self.assertIn(f"type=bind,source={db_socket},target=/var/run/postgresql,rw", db.args)
@@ -503,6 +508,7 @@ class TestServicePlan(unittest.TestCase):
             self.assertIn("--read-only", db.args)
             self.assertNotIn("/var/run/postgresql:rw,noexec,nosuid,nodev,size=8m,uid=999,gid=999,mode=0775", db.args)
             for call in (db, api, worker, provider):
+                self.assertEqual(call.kwargs["store"], store)
                 self.assertIn("--network=" + network, call.args)
                 self.assertNotIn(driver.memory_db_password, " ".join(call.args))
                 self.assertNotIn("DBUS_SESSION_BUS_ADDRESS", " ".join(call.args))
@@ -519,6 +525,25 @@ class TestServicePlan(unittest.TestCase):
                           api.kwargs["process_env"]["MEMORY_RUNTIME_POSTGRES_DSN"])
             self.assertNotIn("MEMORY_RUNTIME_POSTGRES_DSN", provider.kwargs["process_env"])
 
+    def test_memory_store_and_auxiliary_environment_are_disjoint(self):
+        _, manifest = fixture()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            driver = D["Driver"](root, root, manifest, {"scope": "full"}, "owned-test")
+            driver.prepare_memory_store()
+            memory = driver.memory_podman_env()
+            for key in ("HOME", "XDG_RUNTIME_DIR", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "TMPDIR"):
+                self.assertNotEqual(memory[key], driver.env[key])
+                if key != "XDG_RUNTIME_DIR":
+                    self.assertTrue(Path(memory[key]).is_dir())
+            self.assertIn(str(root / "memory-oci"), driver.engine_prefix(D["MEMORY_STORE"]))
+            self.assertNotIn(str(root / "oci"), driver.engine_prefix(D["MEMORY_STORE"]))
+            row = D["memory_service"](D["MEMORY_DB"])
+            with patch.object(driver, "container_status", return_value=("running", 0)), patch.object(driver, "engine") as engine:
+                engine.return_value.returncode = 0
+                self.assertTrue(driver.special_probe(row, {"container": "db", "store": D["MEMORY_STORE"]}))
+                self.assertEqual(engine.call_args.kwargs["store"], D["MEMORY_STORE"])
+
     def test_memory_postgres_refuses_an_existing_socket_mount(self):
         _, manifest = fixture()
         with tempfile.TemporaryDirectory() as tmp:
@@ -532,7 +557,7 @@ class TestServicePlan(unittest.TestCase):
             row = D["memory_service"](role)
             with patch.object(driver, "engine") as podman:
                 with self.assertRaisesRegex(ValueError, "new private PostgreSQL socket"):
-                    driver.container(row, {"container": role}, row["argv"], row["env"], None)
+                    driver.container(row, {"container": role, "store": D["MEMORY_STORE"]}, row["argv"], row["env"], None)
             podman.assert_not_called()
 
     def test_full_memory_socket_requires_private_mount_and_preserves_owned_state_on_stop(self):

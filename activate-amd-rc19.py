@@ -40,8 +40,12 @@ def create_run_directory(run_dir, scope):
     if scope == "full":
         root = private_dir(run_dir)
         expected = root / "xdg-run"
-        require(set(root.iterdir()) == {expected}, "expected only the preprovisioned Full runtime; preserve prior attempts")
+        memory = root / "memory-xdg-run"
+        require(set(root.iterdir()) in ({expected}, {expected, memory}),
+                "expected only the preprovisioned Full runtime; preserve prior attempts")
         private_dir(expected)
+        if memory.exists():
+            private_dir(memory)
     else:
         require(not os.path.lexists(run_dir), "run ID already used; preserve the first result")
         run_dir.mkdir(mode=0o700)

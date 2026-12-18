@@ -63,7 +63,7 @@ def process_metadata(pid, proc, *, owner_id=None, parent_pid=None):
 
 def container_metadata(runtime, entry, proc, live):
     store = entry.get("store", "oci")
-    require(store in {"oci", "wiki-oci", "coder-oci", "openclaw-oci"}, "unexpected OCI store")
+    require(store in {"oci", "wiki-oci", "coder-oci", "openclaw-oci", "memory-oci"}, "unexpected OCI store")
     backend = "overlay" if store == "openclaw-oci" else "vfs"
     containers = runtime / store / (backend + "-containers")
     try:

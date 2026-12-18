@@ -442,19 +442,24 @@ the coordinator. Start and stop must run as the same non-root Linux user in
 the **same retained, loopback-only** network namespace, with pidfds, native
 Vulkan access, and compatible `/usr/bin/node` and rootless `/usr/bin/podman`
 already available. Podman uses the namespace's local network and private
-graph/run roots; there is no image pull, port forwarding or access to a shared
+graph/run roots; there is no image pull, external port forwarding or access to a shared
 container daemon. Stopping does not remove images, work state, or logs.
 
 For Full only, the operator must also provision and retain a mount namespace
 with private propagation. Before start, create
-`$RUNTIME_ROOT/$RUN_ID/xdg-run/systemd` for the non-root runtime user (all
-three directories owned by that user and mode 0700, no symlinks or other
-files), and create an empty mountpoint named `private` there. Inside the
+`$RUNTIME_ROOT/$RUN_ID/xdg-run/systemd` and
+`$RUNTIME_ROOT/$RUN_ID/memory-xdg-run/systemd` for the non-root runtime user
+(all directories owned by that user and mode 0700, no symlinks or other
+files), and create an empty mountpoint named `private` in each. Inside the
 retained mount namespace only, verify that
 `/run/user/<runtime-uid>/systemd/private` is the canonical socket owned by the
-runtime user, then bind that socket file to the mountpoint. Do not mount the
+runtime user, then bind that socket file to both mountpoints. Do not mount the
 user runtime directory; the single socket is needed by Podman's host-side
-internal DNS helper and must not be passed into any container. Run the
+internal DNS helper and must not be passed into any container. Memory uses
+its own `memory-oci`, `memory-oci-run`, XDG runtime, configuration and scratch
+directories. Its internal bridge and loopback provider publication do not
+share the other Full services' rootless pause/port helpers or network config.
+Load the three pinned Memory images only into this store. Run the
 coordinator as the non-root user inside both namespaces. Keep the same
 namespaces and socket bind through confirmed stop; preserve the journal on
 any refusal. The signed driver checks the socket inode and private mount,
