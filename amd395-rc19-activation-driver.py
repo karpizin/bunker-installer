@@ -1341,6 +1341,16 @@ class Driver:
             require(not self.engine("ps", "--format", "{{.ID}}", store=store).stdout.strip(),
                     "Full lifecycle requires an inactive owned OCI store")
 
+    def prepare_resume_podman_runtime(self):
+        require(self.full_resume, "only a resumed Full needs a new Podman pause directory")
+        # --tmpdir preserves the database pin, but rootless Podman separately
+        # creates pause.pid under the new XDG_RUNTIME_DIR. Make that private
+        # parent once before the first Podman command in the new generation.
+        xdg = owned_state_dir(Path(self.env["XDG_RUNTIME_DIR"]))
+        libpod = xdg / "libpod"
+        libpod.mkdir(mode=0o700)
+        (libpod / "tmp").mkdir(mode=0o700)
+
     def asset(self, key):
         return self.prepared / portable(self.manifest["assets"][key]["path"])
 
@@ -1410,6 +1420,7 @@ class Driver:
             self.prepare_openclaw_store()
         if self.full_resume:
             (self.root / "private-grants").mkdir(mode=0o700)
+            self.prepare_resume_podman_runtime()
             self.assert_full_stores_idle()
         rootless = self.engine("info", "--format", "{{.Host.Security.Rootless}}")
         require(rootless.stdout.strip() == "true", "refusing non-rootless OCI engine")

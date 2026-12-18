@@ -209,6 +209,11 @@ class FullResumeTests(unittest.TestCase):
             self.assertEqual(resumed.chat_socket.parent, new / "tmp")
             self.assertIn(str(old / "oci"), resumed.engine_prefix("oci"))
             self.assertIn(str(old / "xdg-run/libpod/tmp"), resumed.engine_prefix("oci"))
+            (new / "xdg-run").mkdir(mode=0o700)
+            resumed.prepare_resume_podman_runtime()
+            self.assertEqual((new / "xdg-run/libpod/tmp").stat().st_mode & 0o777, 0o700)
+            with self.assertRaises(FileExistsError):
+                resumed.prepare_resume_podman_runtime()
             folder = state / "ru"
             folder.mkdir(mode=0o700)
             source = SimpleNamespace(language="ru", slug="ru-fixture", digest="b" * 64)
