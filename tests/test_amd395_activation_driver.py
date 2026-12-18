@@ -134,7 +134,7 @@ class FullResumeTests(unittest.TestCase):
                 db.execute("CREATE TABLE DBConfig (StaticDir, TmpDir, GraphRoot, RunRoot, GraphDriver, VolumeDir)")
                 db.execute("INSERT INTO DBConfig VALUES (?, ?, ?, ?, ?, ?)",
                            (str(graph / "libpod"), str(temporary), str(graph), str(run),
-                            "overlay" if store == D["OPENCLAW_STORE"] else "vfs", str(graph / "volumes")))
+                            "overlay" if store in {"oci", D["OPENCLAW_STORE"]} else "vfs", str(graph / "volumes")))
 
     def test_requires_all_stopped_services_and_original_storage(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -188,6 +188,29 @@ class FullResumeTests(unittest.TestCase):
                 db.execute("UPDATE DBConfig SET TmpDir = ?", (str(root / "foreign"),))
             with self.assertRaisesRegex(ValueError, "database paths differ"):
                 D["full_oci_identity"](root)
+
+    def test_refuses_old_vfs_main_store_for_overlay_full_resume(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp).resolve()
+            self.make_oci_stores(root)
+            self.assertEqual(len(D["full_oci_identity"](root)["stores"]), 4)
+            with sqlite3.connect(root / "oci/db.sql") as db:
+                db.execute("UPDATE DBConfig SET GraphDriver = 'vfs'")
+            with self.assertRaisesRegex(ValueError, "database paths differ"):
+                D["full_oci_identity"](root)
+
+    def test_only_full_main_store_changes_backend(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp).resolve()
+            _, manifest = fixture()
+            identity = {"scope": "full", "run_id": "amd-rc19-test", "model": GEMMA}
+            full = D["Driver"](root, root, manifest, identity, (1, 2))
+            basic = D["Driver"](root, root, manifest, identity | {"scope": "basic"}, (1, 2))
+            self.assertIn("--storage-driver=overlay", full.engine_prefix("oci"))
+            self.assertIn("--storage-driver=vfs", basic.engine_prefix("oci"))
+            for store in D["SYSTEMD_OCI_STORES"]:
+                self.assertIn("--storage-driver=vfs", full.engine_prefix(store))
+            self.assertIn("--storage-driver=overlay", full.engine_prefix(D["OPENCLAW_STORE"]))
 
     def test_persistent_credentials_and_finished_wiki_checkpoint(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -412,7 +435,7 @@ class TestServicePlan(unittest.TestCase):
             self.assertIn("--network=none", call.args)
             self.assertEqual(call.kwargs["store"], D["OPENCLAW_STORE"])
             self.assertIn("--storage-driver=overlay", driver.engine_prefix(D["OPENCLAW_STORE"]))
-            self.assertIn("--storage-driver=vfs", driver.engine_prefix("oci"))
+            self.assertIn("--storage-driver=overlay", driver.engine_prefix("oci"))
             self.assertIn("--storage-driver=vfs", driver.engine_prefix("wiki-oci"))
             driver.prepare_openclaw_store()
             with patch.object(driver, "systemd_podman_env", return_value=driver.env):

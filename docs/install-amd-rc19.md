@@ -457,6 +457,15 @@ already available. Podman uses the namespace's local network and private
 graph/run roots; there is no image pull, port forwarding or access to a shared
 container daemon. Stopping does not remove images, work state, or logs.
 
+For new Full installations, the main private `oci` store uses native rootless
+Overlay, as does the already separate OpenClaw store. This avoids copying
+the entire image filesystem into each writable layer. Basic and the separate
+Coder and Wiki stores keep their existing storage configuration. Do not
+convert a stopped VFS store in place: Full resume verifies the original
+database paths and storage driver, and refuses a different backend. Qualify
+this change on a fresh isolated Linux Full before sealing a successor kit;
+existing signed media and stopped test evidence remain unchanged.
+
 For RC19, use a 300-second signed Basic activation allowance and a 900-second
 signed Full allowance, matching the stock Apple Full launch scenario. The
 Full allowance covers native and OCI preparation, image imports and service

@@ -1235,6 +1235,14 @@ def full_storage_identity(state):
     return result
 
 
+def oci_storage_driver(store, scope):
+    # Full's main store shares image layers instead of copying each container root.
+    # Keep the qualified Basic and dedicated Coder/Wiki store behavior unchanged.
+    require(scope in {"basic", "full"} and store in {"oci", OPENCLAW_STORE, *SYSTEMD_OCI_STORES},
+            "unknown private OCI storage policy")
+    return "overlay" if store == OPENCLAW_STORE or (scope == "full" and store == "oci") else "vfs"
+
+
 def full_oci_identity(root):
     # Podman stores an absolute runtime configuration in each private SQLite
     # database. Reuse those exact paths and refuse a replacement store.
@@ -1258,7 +1266,7 @@ def full_oci_identity(root):
         with closing(sqlite3.connect(db.as_uri() + "?mode=ro&immutable=1", uri=True)) as connection:
             rows = connection.execute("SELECT StaticDir,TmpDir,GraphRoot,RunRoot,GraphDriver,VolumeDir FROM DBConfig").fetchall()
         expected = (str(graph / "libpod"), str(temp), str(graph), str(run),
-                    "overlay" if store == OPENCLAW_STORE else "vfs", str(graph / "volumes"))
+                    oci_storage_driver(store, "full"), str(graph / "volumes"))
         require(rows == [expected], "retained Podman database paths differ from the installation")
         result["stores"][store] = {"graph": [graph.stat().st_dev, graph.stat().st_ino],
                                     "run": [run.stat().st_dev, run.stat().st_ino],
@@ -1285,7 +1293,7 @@ class Driver:
     def engine_prefix(self, store):
         require(store in {"oci", OPENCLAW_STORE} or store in SYSTEMD_OCI_STORES, "unknown private OCI store")
         command = [PODMAN, "--remote=false", "--root", str(self.storage_root / store), "--runroot", str(self.storage_root / (store + "-run")),
-                   "--storage-driver=" + ("overlay" if store == OPENCLAW_STORE else "vfs"),
+                   "--storage-driver=" + oci_storage_driver(store, self.state["identity"]["scope"]),
                    "--cgroup-manager=" + ("systemd" if store in SYSTEMD_OCI_STORES else "cgroupfs"),
                    "--events-backend=file"]
         if self.full_resume:
