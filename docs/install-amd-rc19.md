@@ -96,12 +96,18 @@ the initial failure and choose a new state for a later authorized retry.
 `prepared: true` means verified bytes and selection are staged. It is not
 an installed Basic/Full profile or permission to launch the old platform.
 
-For an isolated Full with the signed medium attached, avoid duplicating its
+For an isolated Basic or Full with the signed medium attached, avoid duplicating its
 immutable payload. Inside the same private mount namespace that will own
 activation and stop, create a fresh mode-0700 state directory owned by the
 non-root operator and a `payload` mount point. The privileged namespace setup
-bind-mounts the verified media's `payload/` at that mount point, then remounts
+bind-mounts the exact selected payload at that mount point, then remounts
 the bind read-only (`mount --bind`, followed by `mount -o remount,bind,ro`).
+For Full the verified media's `payload/` may be used directly if it contains
+exactly the selection. For Basic, create an owner-controlled separate view
+with hardlinks only to the 21 selected signed files, retaining their original
+relative paths; do not link other profiles or additional models. Do not write
+to the linked files or change their permissions. Bind the selected view
+read-only before preparing Basic.
 Do not perform these mounts in the host mount namespace. Drop privileges to
 the operator before running:
 
@@ -115,8 +121,8 @@ This verifies the complete signed selection and matching source inodes, then
 writes only the trust controls and receipt (`payload_mode: readonly-bind`).
 Replay uses the same flag and refuses changed or writable payload mounts,
 missing/extra files, or a different selection. Activation rechecks the
-read-only mount and all hashes; Basic and ordinary copy preparation keep
-their existing behavior. Keep the medium and mount alive for the entire
+read-only mount and all hashes; ordinary copy preparation keeps its existing
+behavior. Keep the medium and mount alive for the entire
 run; extracted OCI and writable service state remain disjoint. After the
 owned stop, leaving the private mount namespace releases the bind without
 changing the signed medium. A detached bind is not a prepared installation.

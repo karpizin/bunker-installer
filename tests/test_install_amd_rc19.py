@@ -68,16 +68,16 @@ class TestInstallAMDRC19(unittest.TestCase):
         return INSTALL.run(action, self.media, self.sha, scope, model, state, key_fingerprint=self.test_fingerprint,
                            payload_mode=payload_mode)
 
-    def mount_fixture(self):
+    def mount_fixture(self, scope="full"):
         self.state.mkdir(mode=0o700)
         (self.state / "payload").mkdir()
-        for row in self.manifest["assets"].values():
+        for row in INSTALL.selection(self.manifest, scope, MODEL):
             target = self.state / row["path"]
             target.parent.mkdir(parents=True, exist_ok=True)
             os.link(self.media / row["path"], target)
 
-    def run_readonly(self):
-        return self.run_kit(scope="full", action="prepare", state=self.state, payload_mode=INSTALL.READONLY_PAYLOAD)
+    def run_readonly(self, scope="full"):
+        return self.run_kit(scope=scope, action="prepare", state=self.state, payload_mode=INSTALL.READONLY_PAYLOAD)
 
     def test_exact_basic_and_full_selections(self):
         basic = self.run_kit()
@@ -202,11 +202,25 @@ class TestInstallAMDRC19(unittest.TestCase):
                 self.run_readonly()
         self.assertFalse((self.state / INSTALL.RECEIPT).exists())
 
-    def test_readonly_reuse_is_not_a_basic_or_verify_mode(self):
-        for scope, action in (("basic", "prepare"), ("full", "verify")):
-            with self.assertRaisesRegex(ValueError, "only supported for Full"):
-                self.run_kit(scope=scope, action=action, state=self.state, payload_mode=INSTALL.READONLY_PAYLOAD)
+    def test_readonly_reuse_is_not_a_verify_mode(self):
+        for scope in ("basic", "full"):
+            with self.assertRaisesRegex(ValueError, "only supported for preparation"):
+                self.run_kit(scope=scope, action="verify", state=self.state, payload_mode=INSTALL.READONLY_PAYLOAD)
         self.assertFalse(self.state.exists())
+
+    def test_readonly_basic_only_admits_selected_assets_and_replays(self):
+        self.mount_fixture("basic")
+        with patch.object(INSTALL, "check_host"), patch.object(INSTALL.os, "statvfs", return_value=SimpleNamespace(f_flag=os.ST_RDONLY)):
+            result = self.run_readonly("basic")
+            self.assertEqual(result, self.run_readonly("basic"))
+            self.assertEqual(result["payload_mode"], INSTALL.READONLY_PAYLOAD)
+            self.assertEqual(INSTALL.receipt_payload_mode(self.state, "basic"), INSTALL.READONLY_PAYLOAD)
+            self.assertFalse((self.state / "payload/module-coder.bin").exists())
+            for row in INSTALL.selection(self.manifest, "basic", MODEL):
+                self.assertTrue((self.state / row["path"]).samefile(self.media / row["path"]))
+            os.link(self.media / "payload/module-coder.bin", self.state / "payload/module-coder.bin")
+            with self.assertRaisesRegex(ValueError, "unselected files"):
+                self.run_readonly("basic")
 
     def test_prepare_ignores_legacy_space_metadata(self):
         self.manifest["profiles"]["basic"].update(prepare_peak_bytes=1, min_free_after_bytes=10**18)
@@ -317,9 +331,9 @@ print(json.dumps({'schema': 'bunker.amd395-activation-driver/v1', 'identity': id
         f.sha = f.sign(m)
         with patch.object(INSTALL, "check_host"):
             if readonly:
-                f.mount_fixture()
+                f.mount_fixture(scope)
                 with patch.object(INSTALL.os, "statvfs", return_value=SimpleNamespace(f_flag=os.ST_RDONLY)):
-                    f.run_readonly()
+                    f.run_readonly(scope)
             else:
                 f.run_kit(scope=scope, action="prepare", state=f.state)
 
@@ -335,6 +349,17 @@ print(json.dumps({'schema': 'bunker.amd395-activation-driver/v1', 'identity': id
                 self.control("start", scope="full")
         self.assertFalse((self.runtime / self.id).exists())
         self.assertFalse((self.runtime / ACTIVATION["SLOT"]).exists())
+
+    def test_activation_rechecks_readonly_basic_payload_before_start(self):
+        self.activate_fixture("basic", readonly=True)
+        with patch.object(INSTALL.os, "statvfs", return_value=SimpleNamespace(f_flag=0)):
+            with self.assertRaisesRegex(ValueError, "mounted read-only"):
+                self.control("start", scope="basic")
+        self.assertFalse((self.runtime / self.id).exists())
+        self.assertFalse((self.runtime / ACTIVATION["SLOT"]).exists())
+        with patch.object(INSTALL.os, "statvfs", return_value=SimpleNamespace(f_flag=os.ST_RDONLY)):
+            self.assertEqual(self.control("start")["phase"], "active")
+            self.assertEqual(self.control("stop")["phase"], "stopped")
 
     def test_unsigned_v2_builder_refuses_test_driver_and_invalid_stock_plan(self):
         self.activate_fixture()

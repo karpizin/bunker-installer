@@ -253,7 +253,7 @@ def receipt_payload_mode(state, scope):
         record = json.loads(stream.read(4 << 20))
     require(type(record) is dict, "invalid preparation receipt")
     mode = record.get("payload_mode")
-    require("payload_mode" not in record or (scope == "full" and mode == READONLY_PAYLOAD),
+    require("payload_mode" not in record or (scope in {"basic", "full"} and record.get("scope") == scope and mode == READONLY_PAYLOAD),
             "invalid prepared payload mode")
     return mode
 
@@ -340,14 +340,14 @@ def preparation_result(reviewed_sha, scope, model, rows, prepared, *, payload_mo
             "verified_asset_count": len(rows), "verified_bytes": sum(row["size_bytes"] for row in rows),
             "prepared": prepared, "activated": False}
     if payload_mode is not None:
-        require(prepared and scope == "full" and payload_mode == READONLY_PAYLOAD, "invalid prepared payload mode")
+        require(prepared and scope in {"basic", "full"} and payload_mode == READONLY_PAYLOAD, "invalid prepared payload mode")
         result["payload_mode"] = payload_mode
     return result
 
 
 def run(action, media, reviewed_sha, scope, model, state=None, *, key_fingerprint=PRODUCT_KEY, payload_mode=None):
-    require(payload_mode is None or (action == "prepare" and scope == "full" and payload_mode == READONLY_PAYLOAD),
-            "read-only payload reuse is only supported for Full preparation")
+    require(payload_mode is None or (action == "prepare" and scope in {"basic", "full"} and payload_mode == READONLY_PAYLOAD),
+            "read-only payload reuse is only supported for preparation")
     media = canonical_dir(media)
     manifest, files = read_trust(media, reviewed_sha, key_fingerprint=key_fingerprint)
     rows = selection(manifest, scope, model)
@@ -368,7 +368,7 @@ def main():
     parser.add_argument("--scope", required=True, choices=("basic", "full"))
     parser.add_argument("--model", required=True, choices=sorted(MODELS))
     parser.add_argument("--state-dir", type=Path)
-    parser.add_argument("--reuse-readonly-payload", action="store_true", help="prepare Full using a pre-mounted read-only payload bind")
+    parser.add_argument("--reuse-readonly-payload", action="store_true", help="prepare using an exact selected read-only payload bind")
     args = parser.parse_args()
     if (args.action == "prepare") != (args.state_dir is not None):
         parser.error("--state-dir is required only for prepare")
