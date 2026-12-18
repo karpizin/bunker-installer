@@ -121,6 +121,24 @@ run; extracted OCI and writable service state remain disjoint. After the
 owned stop, leaving the private mount namespace releases the bind without
 changing the signed medium. A detached bind is not a prepared installation.
 
+For startup diagnostics, after the coordinator and driver have written their
+owned Full journals, run the read-only observer as the same operator. It does
+not invoke Podman or read application log contents, credentials, or command
+arguments into its output. Stream the evidence to another filesystem when
+investigating write failures:
+
+```sh
+python3 -B observe-amd-rc19-start.py --runtime "$FULL_RUNTIME" \
+  --manifest-sha256 "$REVIEWED_SHA" --keeper-pid "$NAMESPACE_KEEPER" --watch
+```
+
+The observer checks the recorded boot, keeper owner and namespaces, records
+launch/application log sizes and timestamps, container metadata presence and
+owned init/conmon wait states. It exits when startup leaves `starting`.
+For a stopped run, omit `--keeper-pid` and `--watch`; stale PID files are then
+recorded only as file metadata, not as live processes. This evidence does not
+replace a readiness receipt, change time budgets, or authorize a retry.
+
 ## Native activation handoff
 
 The original v1 envelope remains preparation-only. For RC19 AMD, prefer
