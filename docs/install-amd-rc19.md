@@ -445,6 +445,20 @@ already available. Podman uses the namespace's local network and private
 graph/run roots; there is no image pull, port forwarding or access to a shared
 container daemon. Stopping does not remove images, work state, or logs.
 
+Use a short, private runtime path (separate from the prepared payload and
+evidence directories) and a short run ID for Full. For example, on the AMD
+acceptance host use `RUNTIME_ROOT=$(mktemp -d "$HOME/r19.XXXXXXXX")` and
+`RUN_ID=amd-rc19-f01`. The root must remain on the same filesystem as the
+prepared directory. Podman 5.7.0 creates a pathname Unix-domain socket below
+`$RUNTIME_ROOT/$RUN_ID/xdg-run/libpod/tmp/rootlessport<random>/.bp.sock`.
+Linux permits at most 107 bytes in that pathname (excluding the terminating
+NUL). A 109-byte actual path reproduced a hang in the Memory provider's
+port helper before its application started; the same length was rejected
+by `AF_UNIX` bind. Keep the payload and full diagnostic evidence at their
+existing locations; only the runtime root and run ID need to be short. Do
+not replace the internal Memory network or loosen its authentication to
+work around the port helper.
+
 For Full only, the operator must also provision and retain a mount namespace
 with private propagation. Before start, create
 `$RUNTIME_ROOT/$RUN_ID/xdg-run/systemd` for the non-root runtime user (all
