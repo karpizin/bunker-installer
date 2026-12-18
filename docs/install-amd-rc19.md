@@ -541,6 +541,10 @@ installation retains its Coder owner, module keys, database credentials and
 n8n encryption key in a private installation record; each run gets new model
 grants, native sockets and logs. Existing OCI image stores and static Geo
 content are reused without loading the signed images and packs again.
+The Podman graph root, run root, temporary directory and Memory network
+configuration remain bound to the original installation. The driver checks
+all four owned OCI stores are inactive and validates the paths recorded in
+their database before declaring a clean stop or accepting a resume.
 The original Qdrant collections are verified instead of restoring the English
 snapshot or creating a new multilingual collection. As in the Apple Wiki
 worker, a completed archive is skipped when its exact provenance count and

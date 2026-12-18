@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import runpy
 import socket
+import sqlite3
 import subprocess
 import tarfile
 import tempfile
@@ -120,6 +121,21 @@ class BasicResumeTests(unittest.TestCase):
 
 
 class FullResumeTests(unittest.TestCase):
+    @staticmethod
+    def make_oci_stores(root):
+        temporary = root / "xdg-run/libpod/tmp"
+        temporary.mkdir(mode=0o700, parents=True)
+        for store in {"oci", D["OPENCLAW_STORE"], *D["SYSTEMD_OCI_STORES"]}:
+            graph = root / store
+            run = root / (store + "-run")
+            graph.mkdir(mode=0o700)
+            run.mkdir(mode=0o700)
+            with sqlite3.connect(graph / "db.sql") as db:
+                db.execute("CREATE TABLE DBConfig (StaticDir, TmpDir, GraphRoot, RunRoot, GraphDriver, VolumeDir)")
+                db.execute("INSERT INTO DBConfig VALUES (?, ?, ?, ?, ?, ?)",
+                           (str(graph / "libpod"), str(temporary), str(graph), str(run),
+                            "overlay" if store == D["OPENCLAW_STORE"] else "vfs", str(graph / "volumes")))
+
     def test_requires_all_stopped_services_and_original_storage(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp).resolve()
@@ -145,6 +161,8 @@ class FullResumeTests(unittest.TestCase):
             entries = [{"id": name, "stopped": True} for name in sorted(D["FULL"] | extra)]
             BasicResumeTests.write_driver_state(old, predecessor, entries)
             (old / "full-storage.json").write_text(json.dumps(D["full_storage_identity"](state)))
+            self.make_oci_stores(old)
+            (old / "full-oci.json").write_text(json.dumps(D["full_oci_identity"](old)))
             self.assertEqual(len(entries), 34)
             self.assertEqual(D["resume_state_root"](new, identity, journal), state)
             entries[0]["stopped"] = False
@@ -159,6 +177,17 @@ class FullResumeTests(unittest.TestCase):
             path.chmod(0o600)
             with self.assertRaisesRegex(ValueError, "storage differs from its clean stop"):
                 D["resume_state_root"](new, identity, journal)
+
+    def test_refuses_a_podman_database_with_a_changed_tmpdir(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp).resolve()
+            self.make_oci_stores(root)
+            proof = D["full_oci_identity"](root)
+            self.assertEqual(len(proof["stores"]), 4)
+            with sqlite3.connect(root / "oci/db.sql") as db:
+                db.execute("UPDATE DBConfig SET TmpDir = ?", (str(root / "foreign"),))
+            with self.assertRaisesRegex(ValueError, "database paths differ"):
+                D["full_oci_identity"](root)
 
     def test_persistent_credentials_and_finished_wiki_checkpoint(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -179,6 +208,7 @@ class FullResumeTests(unittest.TestCase):
             self.assertEqual(resumed.storage_root, old)
             self.assertEqual(resumed.chat_socket.parent, new / "tmp")
             self.assertIn(str(old / "oci"), resumed.engine_prefix("oci"))
+            self.assertIn(str(old / "xdg-run/libpod/tmp"), resumed.engine_prefix("oci"))
             folder = state / "ru"
             folder.mkdir(mode=0o700)
             source = SimpleNamespace(language="ru", slug="ru-fixture", digest="b" * 64)

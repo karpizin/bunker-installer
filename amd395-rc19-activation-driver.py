@@ -19,13 +19,14 @@ import shlex
 import shutil
 import signal
 import socket
+import sqlite3
 import stat
 import subprocess
 import sys
 import tarfile
 import tempfile
 import time
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from io import BytesIO
 from threading import Event, Lock
 from types import SimpleNamespace
@@ -1200,6 +1201,9 @@ def resume_state_root(runtime, identity, journal, *, verify_completion=True):
         completion = runtime.parent / previous / "full-storage.json"
         require(not completion.is_symlink() and read_json(completion) == full_storage_identity(state),
                 "Full persistent storage differs from its clean stop")
+        oci = runtime.parent / previous / "full-oci.json"
+        require(not oci.is_symlink() and read_json(oci) == full_oci_identity(state.parent),
+                "Full OCI storage differs from its clean stop")
     return state
 
 
@@ -1219,6 +1223,46 @@ def full_storage_identity(state):
         require(stat.S_ISREG(info.st_mode) and info.st_uid == os.geteuid() and info.st_nlink == 1
                 and stat.S_IMODE(info.st_mode) == 0o600 and info.st_size > 0, "invalid Full persistent file")
         result[str(path.relative_to(state))] = [info.st_dev, info.st_ino]
+    # Do not silently resume against a changed checkpoint or installation key.
+    for path in (state / "full-installation.json", state / "module-geo/content/generation.json",
+                 *(state / WIKI_WORKER / lang / "checkpoint.json" for lang in ("ru", "zh"))):
+        if os.path.lexists(path):
+            require(path.resolve(strict=True) == path and path.is_file(), "invalid retained installation record")
+            with path.open("rb") as stream:
+                raw = stream.read((1 << 20) + 1)
+            require(len(raw) <= 1 << 20, "retained installation record exceeds its bound")
+            result[str(path.relative_to(state)) + ":sha256"] = hashlib.sha256(raw).hexdigest()
+    return result
+
+
+def full_oci_identity(root):
+    # Podman stores an absolute runtime configuration in each private SQLite
+    # database. Reuse those exact paths and refuse a replacement store.
+    temp = root / "xdg-run/libpod/tmp"
+    info = temp.lstat()
+    require(temp.resolve(strict=True) == temp and stat.S_ISDIR(info.st_mode)
+            and info.st_uid == os.geteuid() and stat.S_IMODE(info.st_mode) & 0o022 == 0,
+            "invalid retained Podman temporary directory")
+    result = {"tmp": [info.st_dev, info.st_ino], "stores": {}}
+    for store in sorted({"oci", OPENCLAW_STORE, *SYSTEMD_OCI_STORES}):
+        graph = owned_state_dir(root / store)
+        run = owned_state_dir(root / (store + "-run"))
+        db = graph / "db.sql"
+        info = db.lstat()
+        require(stat.S_ISREG(info.st_mode) and info.st_uid == os.geteuid() and info.st_nlink == 1
+                and stat.S_IMODE(info.st_mode) & 0o022 == 0,
+                "retained Podman state database is not private")
+        wal = db.with_name("db.sql-wal")
+        require(not os.path.lexists(wal) or (not wal.is_symlink() and wal.stat().st_size == 0),
+                "retained Podman database is not checkpointed")
+        with closing(sqlite3.connect(db.as_uri() + "?mode=ro&immutable=1", uri=True)) as connection:
+            rows = connection.execute("SELECT StaticDir,TmpDir,GraphRoot,RunRoot,GraphDriver,VolumeDir FROM DBConfig").fetchall()
+        expected = (str(graph / "libpod"), str(temp), str(graph), str(run),
+                    "overlay" if store == OPENCLAW_STORE else "vfs", str(graph / "volumes"))
+        require(rows == [expected], "retained Podman database paths differ from the installation")
+        result["stores"][store] = {"graph": [graph.stat().st_dev, graph.stat().st_ino],
+                                    "run": [run.stat().st_dev, run.stat().st_ino],
+                                    "database": [info.st_dev, info.st_ino]}
     return result
 
 
@@ -1244,7 +1288,11 @@ class Driver:
                    "--storage-driver=" + ("overlay" if store == OPENCLAW_STORE else "vfs"),
                    "--cgroup-manager=" + ("systemd" if store in SYSTEMD_OCI_STORES else "cgroupfs"),
                    "--events-backend=file"]
-        config = self.root / "memory-networks"
+        if self.full_resume:
+            # Podman records TmpDir alongside GraphRoot and RunRoot in DBConfig.
+            # Keep that directory with the original store, not the new run.
+            command.extend(("--tmpdir", str(self.storage_root / "xdg-run/libpod/tmp")))
+        config = self.storage_root / "memory-networks"
         if store == "oci" and config.is_dir():
             command.extend(("--network-config-dir", str(config)))
         return command
@@ -1264,7 +1312,7 @@ class Driver:
         if store == OPENCLAW_STORE:
             return self.systemd_podman_env() | {"TMPDIR": str(self.root / OPENCLAW_SCRATCH)}
         env = dict(self.systemd_podman_env() if store in SYSTEMD_OCI_STORES else self.env)
-        config = self.root / "memory-containers.conf"
+        config = self.storage_root / "memory-containers.conf"
         if store == "oci" and config.is_file():
             # Aardvark starts in a user scope even though this store uses cgroupfs.
             env = self.systemd_podman_env()
@@ -1285,6 +1333,13 @@ class Driver:
             raise ValueError(f"rootless Podman {args[0]} timed out") from err
         require(result.returncode in allowed, f"rootless Podman {args[0]} failed (exit {result.returncode})")
         return result
+
+    def assert_full_stores_idle(self):
+        for store in sorted({"oci", OPENCLAW_STORE, *SYSTEMD_OCI_STORES}):
+            owned_state_dir(self.storage_root / store)
+            owned_state_dir(self.storage_root / (store + "-run"))
+            require(not self.engine("ps", "--format", "{{.ID}}", store=store).stdout.strip(),
+                    "Full lifecycle requires an inactive owned OCI store")
 
     def asset(self, key):
         return self.prepared / portable(self.manifest["assets"][key]["path"])
@@ -1355,11 +1410,7 @@ class Driver:
             self.prepare_openclaw_store()
         if self.full_resume:
             (self.root / "private-grants").mkdir(mode=0o700)
-            for store in {"oci", OPENCLAW_STORE, *SYSTEMD_OCI_STORES}:
-                owned_state_dir(self.storage_root / store)
-                owned_state_dir(self.storage_root / (store + "-run"))
-                require(not self.engine("ps", "--format", "{{.ID}}", store=store).stdout.strip(),
-                        "Full resume requires an inactive owned OCI store")
+            self.assert_full_stores_idle()
         rootless = self.engine("info", "--format", "{{.Host.Security.Rootless}}")
         require(rootless.stdout.strip() == "true", "refusing non-rootless OCI engine")
         for row in rows:
@@ -1429,10 +1480,18 @@ class Driver:
 
     def prepare_memory_network(self):
         # Only the token-authenticated provider has a published port on Full's loopback.
-        (self.root / "memory-networks").mkdir(mode=0o700)
+        networks = self.storage_root / "memory-networks"
+        config = self.storage_root / "memory-containers.conf"
         # The outer loopback-only namespace has no uplink for pasta to infer.
-        with (self.root / "memory-containers.conf").open("x", encoding="ascii") as output:
-            output.write('[network]\nnetwork_backend = "netavark"\ndefault_rootless_network_cmd = "slirp4netns"\n')
+        expected = '[network]\nnetwork_backend = "netavark"\ndefault_rootless_network_cmd = "slirp4netns"\n'
+        if self.full_resume:
+            owned_state_dir(networks)
+            require(not config.is_symlink() and config.read_text(encoding="ascii") == expected,
+                    "retained Memory network configuration changed")
+        else:
+            networks.mkdir(mode=0o700)
+            with config.open("x", encoding="ascii") as output:
+                output.write(expected)
         token = self.state["token"]
         self.memory_network = f"rc19-{token}-memory"
         if not hasattr(self, "memory_db_password"):
@@ -2507,10 +2566,12 @@ def main():
         if args.action == "stop":
             driver.stop(rows)
             if args.scope == "full" and journal.get("first_failure") is None:
+                driver.assert_full_stores_idle()
                 write_journal(runtime, full_storage_identity(driver.state_root), "full-storage.json")
+                write_journal(runtime, full_oci_identity(driver.storage_root), "full-oci.json")
         print(json.dumps({"schema": PROTOCOL, "identity": identity, "healthy_services": healthy,
                           "result": "stopped" if args.action == "stop" else "ready"}))
-    except (OSError, ValueError, KeyError, TypeError, RuntimeError, subprocess.SubprocessError, tarfile.TarError) as err:
+    except (OSError, ValueError, KeyError, TypeError, RuntimeError, subprocess.SubprocessError, tarfile.TarError, sqlite3.Error) as err:
         parser.exit(2, f"AMD service driver refused: {err}\n")
 
 
