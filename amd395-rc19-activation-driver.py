@@ -2275,7 +2275,10 @@ class Driver:
                     require(not running, "Coder job still running in the owned store; refusing to discard state")
             else:
                 status = (self.container_status(entry) or ("absent", None))[0]
-                if status == "running":
+                # An interrupted podman run can leave an initialized container
+                # (created init process, but application not started). Stop it
+                # through the same owned Podman path before checking retirement.
+                if status in {"running", "initialized"}:
                     self.engine("stop", "--time", "10", entry["container"], store=entry.get("store", "oci"))
                     status = (self.container_status(entry) or ("absent", None))[0]
                 require(status in {"exited", "stopped", "created", "configured", "absent"},

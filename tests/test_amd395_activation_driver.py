@@ -574,6 +574,34 @@ class TestServicePlan(unittest.TestCase):
             with patch.dict(G, {"full_mount_identity": lambda root, *, fresh: [5, 6]}):
                 driver.stop([])
 
+    def test_stop_recovers_owned_initialized_container_after_interrupted_run(self):
+        _, manifest = fixture()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            driver = D["Driver"](root, root, manifest, {"scope": "full"}, ["boot", 1, 2])
+            entry = {"id": D["MEMORY"], "kind": "oci", "container": "owned-memory"}
+            D["write_journal"](root, {**driver.state, "entries": [entry]})
+            with patch.object(driver, "container_status", side_effect=[("initialized", 0), ("exited", 2)]) as status, \
+                    patch.object(driver, "engine") as engine:
+                driver.stop([])
+            engine.assert_called_once_with("stop", "--time", "10", "owned-memory", store="oci")
+            self.assertEqual(status.call_count, 2)
+            self.assertTrue(json.loads((root / D["JOURNAL"]).read_bytes())["entries"][0]["stopped"])
+
+    def test_stop_refuses_initialized_container_that_remains_initialized(self):
+        _, manifest = fixture()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            driver = D["Driver"](root, root, manifest, {"scope": "full"}, ["boot", 1, 2])
+            entry = {"id": D["MEMORY"], "kind": "oci", "container": "owned-memory"}
+            D["write_journal"](root, {**driver.state, "entries": [entry]})
+            with patch.object(driver, "container_status", return_value=("initialized", 0)), \
+                    patch.object(driver, "engine") as engine:
+                with self.assertRaisesRegex(ValueError, "owned OCI service did not stop"):
+                    driver.stop([])
+            engine.assert_called_once_with("stop", "--time", "10", "owned-memory", store="oci")
+            self.assertFalse(json.loads((root / D["JOURNAL"]).read_bytes())["entries"][0].get("stopped", False))
+
     def test_memory_readiness_requires_the_authenticated_production_backend(self):
         _, manifest = fixture()
         driver = D["Driver"](Path("/unused"), Path("/unused"), manifest, {"scope": "full"}, "owned-test")
