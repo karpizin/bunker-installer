@@ -94,7 +94,7 @@ def build(home, intake, prepared, component, registry, work, openclaw_sha):
             phase = "stage"
             media, review = PIPE["stage_unsigned"](home, prepared, work, hardlink=True)
             phase = "unsigned_manifest"
-            return PIPE["finish_unsigned"](prepared, work, media, review, {"basic": 300, "full": 600},
+            return PIPE["finish_unsigned"](prepared, work, media, review, {"basic": 300, "full": 900},
                                            report | {"handoff_sha256": HANDOFF, "driver_sha256": DRIVER,
                                                      "openclaw_receipt_sha256": openclaw_sha, "registry_receipt_sha256": REGISTRY})
         except PIPE["FAILURES"] as error:

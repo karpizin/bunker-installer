@@ -457,6 +457,14 @@ already available. Podman uses the namespace's local network and private
 graph/run roots; there is no image pull, port forwarding or access to a shared
 container daemon. Stopping does not remove images, work state, or logs.
 
+For RC19, use a 300-second signed Basic activation allowance and a 900-second
+signed Full allowance, matching the stock Apple Full launch scenario. The
+Full allowance covers native and OCI preparation, image imports and service
+readiness. In the actual AMD acceptance run, the former 600-second envelope
+expired at the Protocolist API launch after Memory and OpenClaw had started;
+this did not prove a Protocolist application failure. Changing the allowance
+requires a new reviewed and signed manifest, not an override of a signed kit.
+
 Use a short, private runtime path (separate from the prepared payload and
 evidence directories) and a short run ID for Full. For example, on the AMD
 acceptance host use `RUNTIME_ROOT=$(mktemp -d "$HOME/r19.XXXXXXXX")` and
