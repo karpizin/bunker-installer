@@ -43,7 +43,7 @@ def main():
     driver = d["Driver"](root, root, manifest, identity, netns)
     driver.asset = {name: args.package, "coder-job": args.job}.__getitem__
     row = {"id": name, "port": api_port, "probe": "/health/ready", "expand_bytes": expansion_bytes,
-           "workspace_user": "rc19-coder", "coder_job_manifest": d["CODER_JOB_MANIFEST"],
+           "workspace_user": "@installed-owner", "coder_job_manifest": d["CODER_JOB_MANIFEST"],
            "coder_job_config": args.job_config}
     for key in ("HOME", "XDG_RUNTIME_DIR", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "TMPDIR"):
         Path(driver.env[key]).mkdir(mode=0o700)

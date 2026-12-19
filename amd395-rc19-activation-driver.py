@@ -3,6 +3,7 @@
 
 import argparse
 import base64
+import errno
 import hashlib
 import hmac
 import http.client
@@ -18,13 +19,14 @@ import shlex
 import shutil
 import signal
 import socket
+import sqlite3
 import stat
 import subprocess
 import sys
 import tarfile
 import tempfile
 import time
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from io import BytesIO
 from threading import Event, Lock
 from types import SimpleNamespace
@@ -36,6 +38,7 @@ RELEASE = "v1.2.0-rc19"
 MANIFEST = "linux-amd395-rc19-kit.json"
 PLAN = "payload/amd395-rc19-services.json"
 JOURNAL = "driver-state.json"
+STOP_PORT_GRACE_SECONDS = 75
 OWNER = "com.bunkerai.rc19.owner"
 OWNER_ENV = "BUNKER_RC19_PROCESS_OWNER"
 PROTOCOLIST_API = "module-protocolist"
@@ -48,8 +51,8 @@ MEMORY_SERVICES = {MEMORY, MEMORY_DB, MEMORY_RUNTIME, MEMORY_WORKER}
 MEDIA_LIBRARY = "module-media-library"
 MEDIA_TRANSPORT = "mediaman-apple-transport"
 MEDIA_TRANSPORT_SHA = "6cbced7f99950f6241de86575584c3d72efaa5028744265889e541f40b0ddf57"
-MEDIA_CARRIER_SHA = "74f70d2a9f5243b74d24e2a4fc0410742d1f0865171a61c2d1bd65d8b40a4ae6"
-MEDIA_IMAGE = "sha256:98528566c83dbf1071eb2dbe58254da041ed50c5bb0ac3dc3b8f1365efec1cac"
+MEDIA_CARRIER_SHA = "d3b75a2cca19890d3297cdc9f80710009c01cebbb9646c0ed1e5698115c06168"
+MEDIA_IMAGE = "sha256:a64921660f0cbdb754ddbb5606621b69932e7cbe48660ca526e056986225bd53"
 MEDIA_PORT = 8002
 MEDIA_RELAY = "mediaman-embed-relay"
 MEDIA_RELAY_PORT = 18001
@@ -58,6 +61,9 @@ OPENCLAW = "module-openclaw"
 OPENCLAW_CLIENT = "openclaw"
 OPENCLAW_MODEL = "gemma-4-e4b-it-q6-k"
 OPENCLAW_STATE = "/home/node/.openclaw"
+OPENCLAW_CACHE = "/home/node/.cache"
+OPENCLAW_STORE = "openclaw-oci"
+OPENCLAW_SCRATCH = "openclaw-tmp"
 OPENCLAW_PORT = 18789
 OPENCLAW_MODEL_PORT = 18004
 OPENCLAW_PROBE = "/startupz"
@@ -80,6 +86,7 @@ FULL = BASIC | {
     "wiki-multilingual",
 }
 ID = re.compile(r"[a-z0-9][a-z0-9-]{0,62}")
+BASIC_RUN_ID = re.compile(r"amd-rc19-[a-z0-9][a-z0-9-]{0,40}")
 DIGEST = re.compile(r"sha256:[0-9a-f]{64}")
 ENV_KEY = re.compile(r"[A-Z_][A-Z0-9_]{0,127}")
 NATIVE_ENV = re.compile(r"(?:BUNKER_|LLM_|NEXT_|KIWIX_|QDRANT_|WHISPER_|PIPER_|EMBEDDING_|DEFAULT_|CHANNELS_)[A-Z0-9_]+|PORT|HOSTNAME|NODE_ENV")
@@ -95,8 +102,8 @@ ARCHIVARIUS = "module-archivarius"
 ARCHIVARIUS_STORE = ARCHIVARIUS + "-store"
 DATACLERK = "module-dataclerk"
 DATACLERK_STORE = DATACLERK + "-store"
-PROTOCOLIST_IMAGE = "sha256:30e30166c6dcf86f2ea4b855f0039ec290fd0e7c66771fbf66fe3b2a1a3a884f"
-PROTOCOLIST_CARRIER_SHA = "5065b1718ec7b2b0e765407d91f122060b0f3e29c7eb4f3bc1b781e4b113cdb0"
+PROTOCOLIST_IMAGE = "sha256:29ec70fedc5b3becd8658cb9e456ffb69ca44e5375fce37e38e39ee4e8d94793"
+PROTOCOLIST_CARRIER_SHA = "f463e007bba7973cd479326d39d659cb6caf51a920124429dbf5ef28a99532a9"
 PROTOCOLIST_UID = PROTOCOLIST_GID = 999
 PROTOCOLIST_INPUT, PROTOCOLIST_OUTPUT, PROTOCOLIST_RESERVE = 16384, 4096, 512
 PROTOCOLIST_CONTEXT = PROTOCOLIST_INPUT + PROTOCOLIST_OUTPUT + PROTOCOLIST_RESERVE
@@ -128,6 +135,7 @@ MEMORY_IMAGES = {
 MEMORY_DB_ALIAS = "mem0plus-runtime-db"
 MEMORY_RUNTIME_ALIAS = "mem0plus-runtime"
 MEMORY_DB_DATA = "/var/lib/postgresql/data"
+MEMORY_DB_SOCKET = "/var/run/postgresql"
 MEMORY_PROVIDER_PORT = 8092
 MEMORY_TOKEN_KEY = "full-config/BUNKER_MEMORY_TOKEN"
 MEMORY_READY = {"backend": "mem0plus-runtime-v1"}
@@ -145,6 +153,9 @@ MCP_CONFIG_TARGET = "/etc/bunker-mcp/connections.json"
 N8N_ENGINE = "n8n-engine"
 N8N_BRIDGE = "module-n8n"
 N8N_CATALOG_TARGET = "/etc/bunker-n8n/workflows.json"
+N8N_ENROLLED_PIN = "2728e653971cb3efa31fc7d70386816bb52d1676fa046ddf6d84471489b49e33"
+N8N_CONFIG_SCHEMA = "bunker.macos-full-n8n/v1"
+N8N_FILES = {name: "/etc/bunker-n8n/" + name for name in ("workflows.json", "api-key", "webhook-authorization")}
 UNENROLLED_HEADERS = {AURA: "X-Bunker-Aura-State", MCP_ADAPTER: "X-Bunker-MCP-State",
                       N8N_BRIDGE: "X-Bunker-N8N-State"}
 REGISTRY_ROLE = "full-module-registry"
@@ -281,6 +292,42 @@ def namespace():
     return [Path("/proc/sys/kernel/random/boot_id").read_text().strip(), value.st_dev, value.st_ino]
 
 
+def private_mount(path, mountinfo):
+    matches = []
+    for line in mountinfo.splitlines():
+        fields = line.partition(" - ")[0].split()
+        if len(fields) >= 6:
+            target = re.sub(r"\\(040|011|012|134)", lambda match: chr(int(match[1], 8)), fields[4])
+            if target == str(path):
+                matches.append(fields[6:])
+    return len(matches) == 1 and not any(field.startswith(("shared:", "master:", "propagate_from:"))
+                                         for field in matches[0])
+
+
+def full_memory_socket(runtime, source, mountinfo, *, fresh):
+    uid = os.geteuid()
+    xdg = runtime / "xdg-run"
+    systemd = xdg / "systemd"
+    target = systemd / "private"
+    for directory, child in ((xdg, systemd), (systemd, target)):
+        info = directory.lstat()
+        require(stat.S_ISDIR(info.st_mode) and info.st_uid == uid and stat.S_IMODE(info.st_mode) == 0o700
+                and (not fresh or set(directory.iterdir()) == {child}), "expected a private Full user-manager socket directory")
+    for path in (source, target):
+        info = path.lstat()
+        require(path.resolve(strict=True) == path and stat.S_ISSOCK(info.st_mode) and info.st_uid == uid,
+                "expected the current user's manager socket")
+    require(target.samefile(source) and private_mount(Path("/"), mountinfo) and private_mount(target, mountinfo),
+            "expected the verified user-manager socket bind mounted privately for Full")
+
+
+def full_mount_identity(runtime, *, fresh):
+    source = Path("/run/user") / str(os.getuid()) / "systemd" / "private"
+    full_memory_socket(runtime, source, Path("/proc/self/mountinfo").read_text(), fresh=fresh)
+    info = Path("/proc/self/ns/mnt").stat()
+    return [info.st_dev, info.st_ino]
+
+
 def portable(path):
     value = PurePosixPath(path)
     require(not value.is_absolute() and value.parts and ".." not in value.parts
@@ -310,8 +357,19 @@ def wiki_bindings(assets, selected, scope):
     return mounts
 
 
+def enrolled_n8n_definition(document, port):
+    row = document.get("n8n_enrolled")
+    require(type(row) is dict and set(row) == {"sha256", "text"} and isinstance(row["text"], str),
+            "signed enrolled n8n definition is missing")
+    raw = row["text"].encode("utf-8")
+    address = b"  endpoint: http://bunker-module-n8n:8096\n"
+    require(row["sha256"] == N8N_ENROLLED_PIN == hashlib.sha256(raw).hexdigest()
+            and len(raw) == 3934 and raw.count(address) == 1, "enrolled n8n definition differs from Apple source")
+    return raw.replace(address, f"  endpoint: http://127.0.0.1:{port}\n".encode("ascii"))
+
+
 def render_module_registry(document, ports):
-    require(type(document) is dict and set(document) == {"schema", "modules"}
+    require(type(document) is dict and set(document) in ({"schema", "modules"}, {"schema", "modules", "n8n_enrolled"})
             and document["schema"] == REGISTRY_SCHEMA and type(document["modules"]) is dict
             and document["modules"].keys() == STOCK_GATEWAY_ROUTES.keys(), "incomplete signed stock module registry")
     rendered, bound = {}, set()
@@ -338,7 +396,63 @@ def render_module_registry(document, ports):
                     f"unexpected signed Gateway endpoint field: {role}")
             raw = raw.replace(old, f"  endpoint: http://127.0.0.1:{target}\n".encode("ascii"))
         rendered[role] = raw
+    if "n8n_enrolled" in document:
+        enrolled_n8n_definition(document, ports[N8N_BRIDGE])
     return rendered
+
+
+def read_n8n_config(path):
+    require(path.is_absolute() and path.resolve(strict=True) == path, "n8n enrollment requires a canonical private file")
+    with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as stream:
+        before = os.fstat(stream.fileno())
+        require(stat.S_ISREG(before.st_mode) and before.st_uid == os.geteuid() and stat.S_IMODE(before.st_mode) == 0o600
+                and before.st_nlink == 1 and 0 < before.st_size <= 256 << 10, "n8n enrollment must be an owner-only file")
+        raw = stream.read((256 << 10) + 1)
+        after = os.fstat(stream.fileno())
+        require(len(raw) == before.st_size and (before.st_mtime_ns, before.st_ctime_ns) ==
+                (after.st_mtime_ns, after.st_ctime_ns), "n8n enrollment changed during read")
+    return parse_n8n_config(raw)
+
+
+def parse_n8n_config(raw):
+    # Same enrollment schema and validation as the accepted Apple Full runner.
+    def unique(pairs):
+        row = dict(pairs)
+        require(len(row) == len(pairs), "duplicate n8n enrollment field")
+        return row
+
+    try:
+        row = json.loads(raw, object_pairs_hook=unique)
+    except (UnicodeError, json.JSONDecodeError):
+        raise ValueError("invalid n8n enrollment JSON") from None
+    require(type(row) is dict and row.keys() == {"schema", "api_key", "webhook_authorization", "workflows"}
+            and row["schema"] == N8N_CONFIG_SCHEMA, "invalid n8n enrollment fields")
+    api, auth, flows = row["api_key"], row["webhook_authorization"], row["workflows"]
+    require(type(api) is str and re.fullmatch(r"[A-Za-z0-9._~-]{16,2048}", api)
+            and type(auth) is str and re.fullmatch(r"(?:Bearer )?[A-Za-z0-9._~-]{16,2048}", auth),
+            "n8n requires an API key and a private webhook authorization value")
+    require(type(flows) is list and 1 <= len(flows) <= 100, "n8n requires an explicit nonempty workflow allowlist")
+    fields = {"alias", "display_name", "description", "workflow_id", "webhook_path"}
+    options = {"timeout_seconds": (1, 120), "max_input_bytes": (2, 65536)}
+    seen, paths = set(), set()
+    for flow in flows:
+        require(type(flow) is dict and fields <= flow.keys() <= fields | options.keys(), "invalid n8n workflow fields")
+        for name, limit in (("display_name", 128), ("description", 512)):
+            value = flow[name]
+            require(type(value) is str and value.strip() == value and value.isprintable()
+                    and 0 < len(value.encode()) <= limit, "invalid n8n workflow metadata")
+        alias, webhook = flow["alias"], flow["webhook_path"]
+        require(type(alias) is str and re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,63}", alias) and alias not in seen
+                and type(flow["workflow_id"]) is str and re.fullmatch(r"[A-Za-z0-9_-]{1,128}", flow["workflow_id"])
+                and type(webhook) is str and len(webhook) <= 256 and re.fullmatch(r"/webhook/(?:[A-Za-z0-9_-]+/)*[A-Za-z0-9_-]+", webhook)
+                and webhook not in paths, "invalid or duplicate n8n workflow alias, ID or production webhook")
+        for name, (minimum, maximum) in options.items():
+            require(name not in flow or type(flow[name]) is int and minimum <= flow[name] <= maximum,
+                    "n8n workflow limit is out of bounds")
+        seen.add(alias)
+        paths.add(webhook)
+    return {"workflows.json": json.dumps({"workflows": flows}, ensure_ascii=True).encode("ascii"),
+            "api-key": api.encode("ascii"), "webhook-authorization": auth.encode("ascii")}
 
 
 def wiki_e5_service(port, image):
@@ -584,6 +698,8 @@ def validate_profile(rows, manifest, scope, model):
                                      *UNENROLLED_HEADERS} and value == "@listen")
                         or (name in {ARCHIVARIUS, DATACLERK} and value == "@store-url")
                         or (name in {"vulkan", "gateway", PROTOCOLIST_WORKER} and value == "@selected-model")
+                        or (scope == "full" and name == "vulkan" and value == "@vulkan-host")
+                        or (scope == "full" and name == "gateway" and value in {"@vulkan-socket", "@installed-owner"})
                         or (name == PROTOCOLIST_WORKER and value == "@protocolist-gateway" and "gateway" in seen)
                         or (kind == "state" and name in NATIVE and ID.fullmatch(key)), "unknown or unsafe service value")
         if "expand_bytes" in row:
@@ -593,8 +709,8 @@ def validate_profile(rows, manifest, scope, model):
                     and not args and not env, "Coder requires the signed package and job image, after selected-model Vulkan")
             require(row["coder_job_manifest"] == CODER_JOB_MANIFEST
                     and type(row["coder_job_config"]) is str and DIGEST.fullmatch(row["coder_job_config"])
-                    and type(row["workspace_user"]) is str and ID.fullmatch(row["workspace_user"]),
-                    "invalid Coder OCI identity or test workspace user")
+                    and row["workspace_user"] == "@installed-owner",
+                    "invalid Coder OCI identity or installed workspace owner binding")
         if name == "valhalla":
             require(ROADS in allowed and port == VALHALLA_PORT and probe == "/status"
                     and row["entrypoint"] == "/usr/local/bin/valhalla_service"
@@ -602,7 +718,8 @@ def validate_profile(rows, manifest, scope, model):
                     and row["expand_bytes"] >= sum(ROUTE_MEMBERS.values()),
                     "Valhalla must serve the selected signed road graph, not build tiles")
         if name == "gateway":
-            private_env = {"BUNKER_MODULE_TOKEN_SECRET", "BUNKER_PROTOCOLIST_URL", "BUNKER_OPENCLAW_URL", "BUNKER_LLM_CLIENTS"}
+            private_env = {"BUNKER_MODULE_TOKEN_SECRET", "BUNKER_PROTOCOLIST_URL", "BUNKER_OPENCLAW_URL", "BUNKER_LLM_CLIENTS",
+                           "BUNKER_INSTALLED_N8N_TOOLS_ENABLED"}
             if scope == "full":
                 private_env |= {"BUNKER_FULL_WORKER_FENCE", "BUNKER_LLM_CLIENTS", "BUNKER_MEMORY_URL", "BUNKER_MEMORY_TOKEN"}
             require(private_env.isdisjoint(env),
@@ -615,10 +732,12 @@ def validate_profile(rows, manifest, scope, model):
                 require({service for service, _, _ in STOCK_GATEWAY_ROUTES.values()} <= set(after),
                         "Full Gateway must follow every registered module")
                 require(OPENCLAW in after, "Full Gateway must follow the owned offline OpenClaw relay")
-                require({PROTOCOLIST_API, "vulkan"} <= set(after) and env.get("LLM_URL") == "@url:vulkan"
+                require({PROTOCOLIST_API, "vulkan"} <= set(after) and env.get("LLM_URL") == "http://127.0.0.1:1"
                         and env.get("DEFAULT_AGENT_MODEL") == "@selected-model"
                         and env.get("BUNKER_INFERENCE_ON_DEMAND", "false") == "false"
-                        and "BUNKER_LOCAL_LLM_SOCKET" not in env,
+                        and env.get("BUNKER_LOCAL_LLM_SOCKET") == "@vulkan-socket"
+                        and env.get("BUNKER_BOOTSTRAP_USER_ID") == "@installed-owner"
+                        and env.get("BUNKER_INSTALLED_CODER_TOOL_ENABLED") == "true",
                         "Full Gateway must route Protocolist to the owned selected Vulkan model")
                 require(REGISTRY_ROLE in allowed and CODER in after and env.get("BUNKER_CODER_URL") == "@url:module-coder"
                         and env.get("BUNKER_MODULE_RUNTIME_ENABLED") == "true"
@@ -630,6 +749,8 @@ def validate_profile(rows, manifest, scope, model):
             else:
                 require(not any(k.startswith("BUNKER_WIKI_MULTILINGUAL_") for k in env),
                         "Basic must not use a Full Wiki generation")
+                require(not {"BUNKER_LOCAL_LLM_SOCKET", "BUNKER_BOOTSTRAP_USER_ID", "BUNKER_INSTALLED_CODER_TOOL_ENABLED"} & env.keys(),
+                        "Basic must not admit installed Coder bindings")
         if name not in NATIVE and name != CODER:
             entrypoint = row["entrypoint"]
             require(type(row["image"]) is str and DIGEST.fullmatch(row["image"]) and type(row["mounts"]) is list,
@@ -726,7 +847,8 @@ def validate_profile(rows, manifest, scope, model):
     require(seen == required, "service coverage mismatch")
     if scope == "full":
         args = next(row["argv"] for row in rows if row["id"] == "vulkan")
-        require(exact_option(args, "--alias", ("-a",), "@selected-model"),
+        require(exact_option(args, "--alias", ("-a",), "@selected-model")
+                and exact_option(args, "--host", (), "@vulkan-host"),
                 "Full Vulkan must advertise the accepted model identity to Coder")
         require(exact_option(args, "--model", ("-m",), "@model:0")
                 and exact_option(args, "--ctx-size", ("-c",), str(PROTOCOLIST_CONTEXT))
@@ -902,6 +1024,24 @@ def free_port(port):
         sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         sock.bind(("127.0.0.1", port))
         sock.listen(1)
+
+
+def wait_for_stopped_ports(ports, deadline):
+    while True:
+        busy = []
+        for port in ports:
+            try:
+                free_port(port)
+            except OSError as err:
+                if err.errno != errno.EADDRINUSE:
+                    raise
+                busy.append(port)
+        if not busy:
+            return
+        remaining = deadline - time.monotonic()
+        require(remaining > 0, "owned ports did not clear after stop: " + ", ".join(map(str, busy)))
+        # A stopped listener can still prevent a bind while its connections are in TIME_WAIT.
+        time.sleep(min(0.25, remaining))
 
 
 def check_host_baseline(path):
@@ -1080,21 +1220,160 @@ class OpenClawStatusHandler(BaseHTTPRequestHandler):
         pass
 
 
+def owned_state_dir(path):
+    require(path.resolve(strict=True) == path and path.is_dir()
+            and path.stat().st_uid == os.geteuid() and stat.S_IMODE(path.stat().st_mode) == 0o700,
+            "expected owned and private installation state")
+    return path
+
+
+def basic_resume_state(runtime, identity, journal):
+    require(identity["scope"] == "basic", "invalid Basic resume generation")
+    return resume_state_root(runtime, identity, journal)
+
+
+def resume_state_root(runtime, identity, journal, *, verify_completion=True):
+    origin = journal.get("state_run_id")
+    previous = journal.get("resumed_from")
+    full = identity["scope"] == "full"
+    expected = FULL | {CODER + "-worker", ARCHIVARIUS_STORE, DATACLERK_STORE, MEDIA_RELAY,
+                       OPENCLAW_RELAY, PROTOCOLIST_FENCE} if full else BASIC
+    require(isinstance(origin, str) and BASIC_RUN_ID.fullmatch(origin)
+            and isinstance(previous, str) and BASIC_RUN_ID.fullmatch(previous)
+            and runtime.name not in {origin, previous}, "invalid resume generation")
+    for name in {origin, previous}:
+        root = owned_state_dir(runtime.parent / name)
+        require(not any((root / path).is_symlink() for path in ("activation.json", JOURNAL)),
+                "resume predecessor has a symlinked receipt")
+        activation = read_json(root / "activation.json")
+        require(activation.get("identity") == identity | {"run_id": name}
+                and activation.get("phase") == "stopped" and activation.get("first_failure") is None
+                and activation.get("state_run_id", name) == origin,
+                "resume predecessor does not identify this stopped installation")
+        stopped = read_json(root / JOURNAL)
+        entries = stopped.get("entries")
+        require(stopped.get("identity") == activation["identity"] and type(entries) is list
+                and len(entries) == len(expected) and {entry["id"] for entry in entries} == expected
+                and all(entry.get("stopped") is True for entry in entries),
+                "resume predecessor has unverified stopped services")
+    claim_path = runtime.parent / previous / "resume-child.json"
+    require(not claim_path.is_symlink(), "state reservation is a symlink")
+    claim = read_json(claim_path)
+    require(claim == {"identity": identity}, "state is not reserved for this generation")
+    state = owned_state_dir(runtime.parent / origin / "state")
+    gateway = owned_state_dir(state / "gateway")
+    owned_state_dir(state / "qdrant" / "storage")
+    for name in ("auth-db", "channels-db"):
+        db = gateway / name
+        require(db.is_file() and not db.is_symlink() and db.stat().st_uid == os.geteuid()
+                and stat.S_IMODE(db.stat().st_mode) == 0o600 and db.stat().st_size > 0,
+                f"resume requires the original Gateway {name}")
+    if full and verify_completion:
+        completion = runtime.parent / previous / "full-storage.json"
+        require(not completion.is_symlink() and read_json(completion) == full_storage_identity(state),
+                "Full persistent storage differs from its clean stop")
+        oci = runtime.parent / previous / "full-oci.json"
+        require(not oci.is_symlink() and read_json(oci) == full_oci_identity(state.parent),
+                "Full OCI storage differs from its clean stop")
+    return state
+
+
+def full_storage_identity(state):
+    # As in Apple's DesktopState, bind the installation to its actual storage,
+    # not just to the directory names in the previous generation's receipt.
+    paths = [state, *(state / name for name in sorted(FULL | {ARCHIVARIUS_STORE, DATACLERK_STORE})),
+             state / "gateway/modules", state / "qdrant/storage", state / "module-coder/workspace",
+             state / "module-geo/content", state / "valhalla/graph"]
+    result = {}
+    for path in paths:
+        info = owned_state_dir(path).stat()
+        result[str(path.relative_to(state))] = [info.st_dev, info.st_ino]
+    for name in ("auth-db", "channels-db", "full-installation.json"):
+        path = state / "gateway" / name if name != "full-installation.json" else state / name
+        info = path.lstat()
+        require(stat.S_ISREG(info.st_mode) and info.st_uid == os.geteuid() and info.st_nlink == 1
+                and stat.S_IMODE(info.st_mode) == 0o600 and info.st_size > 0, "invalid Full persistent file")
+        result[str(path.relative_to(state))] = [info.st_dev, info.st_ino]
+    # Do not silently resume against a changed checkpoint or installation key.
+    for path in (state / "full-installation.json", state / "module-geo/content/generation.json",
+                 *(state / WIKI_WORKER / lang / "checkpoint.json" for lang in ("ru", "zh"))):
+        if os.path.lexists(path):
+            require(path.resolve(strict=True) == path and path.is_file(), "invalid retained installation record")
+            with path.open("rb") as stream:
+                raw = stream.read((1 << 20) + 1)
+            require(len(raw) <= 1 << 20, "retained installation record exceeds its bound")
+            result[str(path.relative_to(state)) + ":sha256"] = hashlib.sha256(raw).hexdigest()
+    return result
+
+
+def oci_storage_driver(store, scope):
+    # Full's main store shares image layers instead of copying each container root.
+    # Keep the qualified Basic and dedicated Coder/Wiki store behavior unchanged.
+    require(scope in {"basic", "full"} and store in {"oci", OPENCLAW_STORE, *SYSTEMD_OCI_STORES},
+            "unknown private OCI storage policy")
+    return "overlay" if store == OPENCLAW_STORE or (scope == "full" and store == "oci") else "vfs"
+
+
+def full_oci_identity(root):
+    # Podman stores an absolute runtime configuration in each private SQLite
+    # database. Reuse those exact paths and refuse a replacement store.
+    temp = root / "xdg-run/libpod/tmp"
+    info = temp.lstat()
+    require(temp.resolve(strict=True) == temp and stat.S_ISDIR(info.st_mode)
+            and info.st_uid == os.geteuid() and stat.S_IMODE(info.st_mode) & 0o022 == 0,
+            "invalid retained Podman temporary directory")
+    result = {"tmp": [info.st_dev, info.st_ino], "stores": {}}
+    for store in sorted({"oci", OPENCLAW_STORE, *SYSTEMD_OCI_STORES}):
+        graph = owned_state_dir(root / store)
+        run = owned_state_dir(root / (store + "-run"))
+        db = graph / "db.sql"
+        info = db.lstat()
+        require(stat.S_ISREG(info.st_mode) and info.st_uid == os.geteuid() and info.st_nlink == 1
+                and stat.S_IMODE(info.st_mode) & 0o022 == 0,
+                "retained Podman state database is not private")
+        wal = db.with_name("db.sql-wal")
+        require(not os.path.lexists(wal) or (not wal.is_symlink() and wal.stat().st_size == 0),
+                "retained Podman database is not checkpointed")
+        with closing(sqlite3.connect(db.as_uri() + "?mode=ro&immutable=1", uri=True)) as connection:
+            rows = connection.execute("SELECT StaticDir,TmpDir,GraphRoot,RunRoot,GraphDriver,VolumeDir FROM DBConfig").fetchall()
+        expected = (str(graph / "libpod"), str(temp), str(graph), str(run),
+                    oci_storage_driver(store, "full"), str(graph / "volumes"))
+        require(rows == [expected], "retained Podman database paths differ from the installation")
+        result["stores"][store] = {"graph": [graph.stat().st_dev, graph.stat().st_ino],
+                                    "run": [run.stat().st_dev, run.stat().st_ino],
+                                    "database": [info.st_dev, info.st_ino]}
+    return result
+
+
 class Driver:
-    def __init__(self, runtime, prepared, manifest, identity, netns):
+    def __init__(self, runtime, prepared, manifest, identity, netns, *, resume_state=None):
         self.root, self.prepared, self.manifest, self.netns = runtime, prepared, manifest, netns
+        self.state_root = resume_state if resume_state is not None else runtime / "state"
+        self.resuming = resume_state is not None
+        self.full_resume = self.resuming and identity["scope"] == "full"
+        self.storage_root = self.state_root.parent if self.full_resume else runtime
         self.state = {"identity": identity, "namespace": netns, "token": secrets.token_hex(16), "entries": []}
+        self.installed_owner = "usr_" + secrets.token_hex(16) if identity["scope"] == "full" else None
+        self.chat_socket = (runtime / "tmp" / "chat.sock" if self.full_resume
+                            else self.state_root / "vulkan" / "chat.sock")
         self.env = {"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "LC_ALL": "C.UTF-8", "HOME": str(runtime / "home"),
                     "XDG_RUNTIME_DIR": str(runtime / "xdg-run"), "XDG_CONFIG_HOME": str(runtime / "xdg-config"),
                     "XDG_DATA_HOME": str(runtime / "xdg-data"), "TMPDIR": str(runtime / "tmp")}
         self.deadline = time.monotonic() + manifest["activation"]["profiles"][identity["scope"]]["timeout_seconds"]
+        self.n8n_mode = "unenrolled"
+        self.n8n_enrollment = None
 
     def engine_prefix(self, store):
-        require(store == "oci" or store in SYSTEMD_OCI_STORES, "unknown private OCI store")
-        command = [PODMAN, "--remote=false", "--root", str(self.root / store), "--runroot", str(self.root / (store + "-run")),
-                   "--storage-driver=vfs", "--cgroup-manager=" + ("systemd" if store in SYSTEMD_OCI_STORES else "cgroupfs"),
+        require(store in {"oci", OPENCLAW_STORE} or store in SYSTEMD_OCI_STORES, "unknown private OCI store")
+        command = [PODMAN, "--remote=false", "--root", str(self.storage_root / store), "--runroot", str(self.storage_root / (store + "-run")),
+                   "--storage-driver=" + oci_storage_driver(store, self.state["identity"]["scope"]),
+                   "--cgroup-manager=" + ("systemd" if store in SYSTEMD_OCI_STORES else "cgroupfs"),
                    "--events-backend=file"]
-        config = self.root / "memory-networks"
+        if self.full_resume:
+            # Podman records TmpDir alongside GraphRoot and RunRoot in DBConfig.
+            # Keep that directory with the original store, not the new run.
+            command.extend(("--tmpdir", str(self.storage_root / "xdg-run/libpod/tmp")))
+        config = self.storage_root / "memory-networks"
         if store == "oci" and config.is_dir():
             command.extend(("--network-config-dir", str(config)))
         return command
@@ -1103,7 +1382,7 @@ class Driver:
         manager_bus = Path("/run/user") / str(os.getuid()) / "bus"
         require(manager_bus.resolve() == manager_bus and manager_bus.is_socket()
                 and manager_bus.stat().st_uid == os.getuid(),
-                "isolated workers require the current user's systemd manager for rootless resource limits")
+                "isolated Podman requires the current user's systemd bus")
         # Only Podman needs the user manager; the job does not receive this socket.
         return self.env | {"DBUS_SESSION_BUS_ADDRESS": "unix:path=" + str(manager_bus)}
 
@@ -1111,9 +1390,13 @@ class Driver:
         return self.systemd_podman_env()
 
     def engine_env(self, store):
+        if store == OPENCLAW_STORE:
+            return self.systemd_podman_env() | {"TMPDIR": str(self.root / OPENCLAW_SCRATCH)}
         env = dict(self.systemd_podman_env() if store in SYSTEMD_OCI_STORES else self.env)
-        config = self.root / "memory-containers.conf"
+        config = self.storage_root / "memory-containers.conf"
         if store == "oci" and config.is_file():
+            # Aardvark starts in a user scope even though this store uses cgroupfs.
+            env = self.systemd_podman_env()
             env["CONTAINERS_CONF_OVERRIDE"] = str(config)
         return env
 
@@ -1132,6 +1415,23 @@ class Driver:
         require(result.returncode in allowed, f"rootless Podman {args[0]} failed (exit {result.returncode})")
         return result
 
+    def assert_full_stores_idle(self):
+        for store in sorted({"oci", OPENCLAW_STORE, *SYSTEMD_OCI_STORES}):
+            owned_state_dir(self.storage_root / store)
+            owned_state_dir(self.storage_root / (store + "-run"))
+            require(not self.engine("ps", "--format", "{{.ID}}", store=store).stdout.strip(),
+                    "Full lifecycle requires an inactive owned OCI store")
+
+    def prepare_resume_podman_runtime(self):
+        require(self.full_resume, "only a resumed Full needs a new Podman pause directory")
+        # --tmpdir preserves the database pin, but rootless Podman separately
+        # creates pause.pid under the new XDG_RUNTIME_DIR. Make that private
+        # parent once before the first Podman command in the new generation.
+        xdg = owned_state_dir(Path(self.env["XDG_RUNTIME_DIR"]))
+        libpod = xdg / "libpod"
+        libpod.mkdir(mode=0o700)
+        (libpod / "tmp").mkdir(mode=0o700)
+
     def asset(self, key):
         return self.prepared / portable(self.manifest["assets"][key]["path"])
 
@@ -1140,6 +1440,13 @@ class Driver:
             return value
         if value == "@selected-model":
             return self.state["identity"]["model"]
+        if value in {"@vulkan-host", "@vulkan-socket", "@installed-owner"}:
+            require(self.installed_owner is not None, "installed inference bindings require Full")
+            if value == "@installed-owner":
+                return self.installed_owner
+            endpoint = str(self.chat_socket)
+            require("," not in endpoint and len(os.fsencode(endpoint)) <= 107, "use a short private Full runtime path for the native model socket")
+            return ("127.0.0.1," + endpoint) if value == "@vulkan-host" else endpoint
         if value == "@protocolist-gateway":
             return f"http://127.0.0.1:{ports['gateway']}" + PROTOCOLIST_COMPLETIONS
         kind, _, key = value[1:].partition(":")
@@ -1155,10 +1462,16 @@ class Driver:
             return str(row["port"])
         if kind == "listen":
             return f"127.0.0.1:{row['port']}"
-        return str(self.root / "state" / row["id"] / key)
+        target = self.state_root / row["id"] / key
+        if self.resuming:
+            require(not target.is_symlink(), "resumed state path is a symlink")
+        return str(target)
 
     def prepare(self, rows):
         require(not (self.root / JOURNAL).exists(), "driver journal already exists")
+        full = self.state["identity"]["scope"] == "full"
+        if full:
+            self.state["mount_namespace"] = full_mount_identity(self.root, fresh=True)
         check_host_baseline(self.asset("host-packages"))
         for row in rows:
             for port in service_ports(row):
@@ -1171,13 +1484,25 @@ class Driver:
         require(all(os.access(tool, os.X_OK) for tool in (PODMAN, NODE)), "required native Node or rootless Podman is missing")
         write_journal(self.root, self.state)
         for key in ("HOME", "XDG_RUNTIME_DIR", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "TMPDIR"):
-            Path(self.env[key]).mkdir(mode=0o700)
-        for directory in ("logs", "native", "state"):
+            if not (full and key == "XDG_RUNTIME_DIR"):
+                Path(self.env[key]).mkdir(mode=0o700)
+        for directory in ("logs", "native"):
             (self.root / directory).mkdir(mode=0o700)
+        if not self.resuming:
+            self.state_root.mkdir(mode=0o700)
         for row in rows:
-            (self.root / "state" / row["id"]).mkdir(mode=0o700)
+            folder = self.state_root / row["id"]
+            if self.resuming:
+                owned_state_dir(folder)
+            else:
+                folder.mkdir(mode=0o700)
         if self.state["identity"]["scope"] == "full":
             self.prepare_module_registry({row["id"]: row["port"] for row in rows})
+            self.prepare_openclaw_store()
+        if self.full_resume:
+            (self.root / "private-grants").mkdir(mode=0o700)
+            self.prepare_resume_podman_runtime()
+            self.assert_full_stores_idle()
         rootless = self.engine("info", "--format", "{{.Host.Security.Rootless}}")
         require(rootless.stdout.strip() == "true", "refusing non-rootless OCI engine")
         for row in rows:
@@ -1196,34 +1521,73 @@ class Driver:
                 self.prepare_coder(row)
             else:
                 if name == "valhalla":
-                    unpack_valhalla(self.asset(ROADS), self.root / "state" / name / "graph",
-                                    row["expand_bytes"], self.deadline)
+                    if self.full_resume:
+                        owned_state_dir(self.state_root / name / "graph")
+                    else:
+                        unpack_valhalla(self.asset(ROADS), self.state_root / name / "graph",
+                                        row["expand_bytes"], self.deadline)
                 store = "wiki-oci" if name == WIKI_WORKER and row["probe"] == "scheduled" else "oci"
-                if name not in {WIKI_E5_ROLE, PROTOCOLIST_WORKER, MEMORY_WORKER}:
+                if name == OPENCLAW:
+                    store = OPENCLAW_STORE
+                if not self.full_resume and name not in {WIKI_E5_ROLE, PROTOCOLIST_WORKER, MEMORY_WORKER}:
                     self.load_service_image(name, self.asset(name), row["image"], store=store)
                 info = self.engine("image", "inspect", "--format", "{{.Id}} {{.Os}} {{.Architecture}}", row["image"], store=store)
                 require(info.stdout.split() in ([row["image"], "linux", "amd64"], [row["image"][7:], "linux", "amd64"]),
                         f"{name} OCI image does not match signed Linux AMD64 config digest")
                 if name == OPENCLAW:
                     revision = self.engine("image", "inspect", "--format",
-                                           '{{index .Config.Labels "org.opencontainers.image.revision"}}', row["image"])
+                                           '{{index .Config.Labels "org.opencontainers.image.revision"}}', row["image"], store=store)
                     require(revision.stdout.strip() == OPENCLAW_REVISION, "OpenClaw image differs from signed Apple source")
-                if name == "module-geo":
+                if name == "module-geo" and not self.full_resume:
                     self.prepare_geo(row)
-                elif name == MCP_ADAPTER:
+                elif name == MCP_ADAPTER and not self.full_resume:
                     self.prepare_unenrolled_mcp()
-                elif name == N8N_BRIDGE:
+                elif name == N8N_BRIDGE and not self.full_resume:
                     self.prepare_unenrolled_n8n()
+
+    def installation_credentials(self):
+        path = self.state_root / "full-installation.json"
+        selection = {key: value for key, value in self.state["identity"].items() if key != "run_id"}
+        fields = ("module_secret", "qdrant_key", "memory_db_password", "n8n_key", "openclaw_gateway_token",
+                  "archivarius_admin", "dataclerk_admin")
+        if self.full_resume:
+            info = path.lstat()
+            require(stat.S_ISREG(info.st_mode) and info.st_uid == os.geteuid() and info.st_nlink == 1
+                    and stat.S_IMODE(info.st_mode) == 0o600, "Full installation credentials are not private")
+            record = read_json(path)
+            require(record.get("selection") == selection and set(record) == {"selection", "owner", *fields}
+                    and re.fullmatch(r"usr_[0-9a-f]{32}", record.get("owner", ""))
+                    and all(re.fullmatch(r"[0-9a-f]{64}", record.get(key, "")) for key in fields),
+                    "Full installation credentials or selection changed")
+        else:
+            record = {"selection": selection, "owner": self.installed_owner,
+                      **{key: secrets.token_hex(32) for key in fields}}
+            with os.fdopen(os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600), "w") as output:
+                json.dump(record, output, sort_keys=True)
+                output.flush()
+                os.fsync(output.fileno())
+        self.installed_owner = record["owner"]
+        for key in fields:
+            setattr(self, key, record[key])
 
     def prepare_memory_network(self):
         # Only the token-authenticated provider has a published port on Full's loopback.
-        (self.root / "memory-networks").mkdir(mode=0o700)
+        networks = self.storage_root / "memory-networks"
+        config = self.storage_root / "memory-containers.conf"
         # The outer loopback-only namespace has no uplink for pasta to infer.
-        with (self.root / "memory-containers.conf").open("x", encoding="ascii") as output:
-            output.write('[network]\nnetwork_backend = "netavark"\ndefault_rootless_network_cmd = "slirp4netns"\n')
+        expected = '[network]\nnetwork_backend = "netavark"\ndefault_rootless_network_cmd = "slirp4netns"\n'
+        if self.full_resume:
+            owned_state_dir(networks)
+            require(not config.is_symlink() and config.read_text(encoding="ascii") == expected,
+                    "retained Memory network configuration changed")
+        else:
+            networks.mkdir(mode=0o700)
+            with config.open("x", encoding="ascii") as output:
+                output.write(expected)
         token = self.state["token"]
         self.memory_network = f"rc19-{token}-memory"
-        self.memory_db_password = secrets.token_hex(32)
+        if not hasattr(self, "memory_db_password"):
+            self.memory_db_password = secrets.token_hex(32)
         self.engine("network", "create", "--driver=bridge", "--internal", "--label", f"{OWNER}={token}",
                     self.memory_network)
         network, = json.loads(self.engine("network", "inspect", self.memory_network).stdout)
@@ -1237,23 +1601,93 @@ class Driver:
               request_headers={"Authorization": "Bearer " + self.module_key(MEMORY_TOKEN_KEY)})
 
     def prepare_unenrolled_mcp(self):
-        path = self.root / "state" / MCP_ADAPTER / "connections.json"
+        path = self.state_root / MCP_ADAPTER / "connections.json"
         with path.open("x", encoding="ascii") as output:
             json.dump({"mode": "unenrolled", "connections": []}, output, sort_keys=True)
             output.write("\n")
 
     def prepare_unenrolled_n8n(self):
         # The Apple image supplies this empty catalog; the AMD intake does not.
-        path = self.root / "state" / N8N_BRIDGE / "workflows.json"
+        path = self.state_root / N8N_BRIDGE / "workflows.json"
         with path.open("xb") as output:
             output.write(b'{"workflows":[]}\n')
+        (path.parent / "bridge-data").mkdir(mode=0o700)
+
+    def prepare_enrolled_n8n(self, rows):
+        require(self.full_resume and self.n8n_enrollment is not None, "n8n enrollment requires an existing Full installation")
+        self.n8n_ports = {row["id"]: row["port"] for row in rows if row["id"] in {N8N_ENGINE, N8N_BRIDGE}}
+        require(len(self.n8n_ports) == 2, "incomplete n8n topology")
+        owned_state_dir(self.state_root / N8N_BRIDGE / "bridge-data")
+        root = self.root / "n8n-local"
+        root.mkdir(mode=0o700)
+        for name, raw in self.n8n_enrollment.items():
+            with os.fdopen(os.open(root / name, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o400), "wb") as stream:
+                stream.write(raw)
+        self.n8n_network = f"rc19-{self.state['token']}-n8n"
+        self.engine("network", "create", "--driver=bridge", "--internal", "--label", f"{OWNER}={self.state['token']}", self.n8n_network)
+        network, = json.loads(self.engine("network", "inspect", self.n8n_network).stdout)
+        require(network["name"] == self.n8n_network and network["driver"] == "bridge" and network["internal"] is True
+                and network["dns_enabled"] is True and network["labels"].get(OWNER) == self.state["token"],
+                "n8n enrollment requires its owned internal network")
+
+    def project_n8n_registry(self):
+        # Keep the retained installation registry unchanged; only the new Gateway sees the opted-in definition.
+        source = self.state_root / "gateway/modules"
+        target = self.root / "n8n-registry"
+        target.mkdir(mode=0o700)
+        for name in sorted(set(STOCK_GATEWAY_ROUTES) | {"coder"}):
+            raw = self.n8n_definition if name == "n8n" else (owned_state_dir(source / name) / "module.yaml").read_bytes()
+            folder = target / name
+            folder.mkdir(mode=0o700)
+            (folder / "module.yaml").write_bytes(raw)
+        return target
+
+    def n8n_ready(self, row, entry, deadline, alive):
+        if row["id"] == N8N_ENGINE:
+            script = ("Promise.all(['/healthz/readiness','/rest/settings'].map(path=>"
+                      "fetch('http://127.0.0.1:'+process.argv[1]+path))).then(rows=>"
+                      "process.exit(rows.every(r=>r.ok)?0:1),()=>process.exit(1))")
+            while time.monotonic() < deadline:
+                require(alive(), "owned n8n engine exited before readiness")
+                if self.engine("exec", entry["container"], "node", "-e", script, str(row["port"]), allowed=(0, 1)).returncode == 0:
+                    return
+                time.sleep(0.25)
+            raise ValueError("owned n8n engine readiness timed out")
+        probe(row | {"probe": "/health"}, deadline, alive, None, status=204)
+        # As in the Apple health check, prove the actual key can read the local engine.
+        upstream = f"http://{N8N_ENGINE}:{self.n8n_ports[N8N_ENGINE]}/api/v1/workflows?limit=1"
+        while time.monotonic() < deadline:
+            require(alive(), "owned n8n bridge exited during authenticated readiness")
+            result = self.engine("exec", entry["container"], "/bin/sh", "-ec",
+                                 'wget -S -O /dev/null --header="X-N8N-API-KEY: $(cat /etc/bunker-n8n/api-key)" "$1"',
+                                 "probe", upstream, allowed=(0, 1))
+            if result.returncode == 0:
+                return
+            # A route that is not yet registered is transient; do not retry an invalid key.
+            codes = re.findall(r"HTTP/\d(?:\.\d)?\s+(\d{3})\b", result.stderr)
+            require(codes and codes[-1] in {"404", "503"}, "n8n authenticated readiness refused: HTTP " + (codes[-1] if codes else "unknown"))
+            time.sleep(0.25)
+        raise ValueError("n8n authenticated readiness timed out")
+
+    def n8n_admin_ready(self, row, deadline, alive):
+        # n8n readiness can precede REST registration during the first migrations.
+        probe(row, deadline, alive, None)
+        probe(row | {"probe": "/rest/settings"}, deadline, alive, None)
 
     def prepare_module_registry(self, ports):
         self.module_registry_ports = dict(ports)
         pinned = self.manifest["assets"][REGISTRY_ROLE]["sha256"]
         document = read_json(self.asset(REGISTRY_ROLE), limit=1 << 20, digest=pinned)
         definitions = render_module_registry(document, ports)
-        root = self.root / "state/gateway/modules"
+        if self.n8n_mode == "enrolled":
+            self.n8n_definition = enrolled_n8n_definition(document, ports[N8N_BRIDGE])
+        root = self.state_root / "gateway/modules"
+        if self.full_resume:
+            owned_state_dir(root)
+            for name, raw in definitions.items():
+                path = owned_state_dir(root / name) / "module.yaml"
+                require(not path.is_symlink() and path.read_bytes() == raw, "Full module definition differs from signed plan")
+            return
         root.mkdir(mode=0o700, parents=True)
         for name, raw in definitions.items():
             folder = root / name
@@ -1262,7 +1696,7 @@ class Driver:
 
     def prepare_geo(self, row):
         require(row["expand_bytes"] >= GEO_EXPANDED_BYTES, "Geo generation exceeds its signed expansion budget")
-        root = self.root / "state/module-geo/content"
+        root = self.state_root / "module-geo/content"
         root.mkdir(mode=0o700)
         trust = self.asset("geo-public-trust").read_bytes()
         require(hashlib.sha256(trust).hexdigest() == GEO_TRUST_SHA, "Geo trust store does not match RC19")
@@ -1304,7 +1738,7 @@ class Driver:
             stream.write("\n")
 
     def geo_ready(self, row, alive):
-        record = self.root / "state/module-geo/content/generation.json"
+        record = self.state_root / "module-geo/content/generation.json"
         expected = hashlib.sha256(record.read_bytes()).hexdigest()
         deadline = min(self.deadline, time.monotonic() + 120)
         while time.monotonic() < deadline:
@@ -1324,8 +1758,9 @@ class Driver:
         raise ValueError("owned Geo readiness timed out")
 
     def load_service_image(self, name, source, image, *, store="oci"):
+        scratch = self.root / (OPENCLAW_SCRATCH if store == OPENCLAW_STORE else "tmp")
         with (self.root / "logs" / f"{name}-load.log").open("xb") as log, \
-                local_image_archive(source, name, image, self.root / "tmp", self.deadline) as local:
+                local_image_archive(source, name, image, scratch, self.deadline) as local:
             if local != source:
                 log.write(b"Using a private OCI carrier with a local alias; manifest and blobs are unchanged.\n")
                 log.flush()
@@ -1352,7 +1787,8 @@ class Driver:
                 require(result.returncode == 0, f"offline Coder setup failed (exit {result.returncode})")
             require(self.engine("info", "--format", "{{.Host.Security.Rootless}}", store="coder-oci").stdout.strip()
                     == "true", "Coder sandbox must use rootless Podman")
-            self.engine("load", "--input", str(self.asset("coder-job")), log=log, store="coder-oci")
+            if not self.full_resume:
+                self.engine("load", "--input", str(self.asset("coder-job")), log=log, store="coder-oci")
         ref = CODER_JOB_PREFIX + row["coder_job_manifest"]
         details = self.engine("image", "inspect", "--format", "{{.Digest}} {{.Id}} {{.Os}} {{.Architecture}}",
                               ref, store="coder-oci").stdout.split()
@@ -1371,12 +1807,18 @@ class Driver:
 
     def start_coder(self, row, entry, ports, log):
         target = self.root / "native" / CODER
-        state = self.root / "state" / CODER
+        state = self.state_root / CODER
         workspace = state / "workspace"
-        workspace.mkdir(mode=0o700)
-        registry = self.root / "state" / "gateway" / "modules" / "coder"
-        registry.mkdir(mode=0o700, parents=True)
-        shutil.copyfile(target / CODER_PACKAGE / "module.yaml", registry / "module.yaml")
+        registry = self.state_root / "gateway" / "modules" / "coder"
+        if self.full_resume:
+            owned_state_dir(workspace)
+            path = owned_state_dir(registry) / "module.yaml"
+            require(not path.is_symlink() and path.read_bytes() == (target / CODER_PACKAGE / "module.yaml").read_bytes(),
+                    "retained Coder definition differs from signed carrier")
+        else:
+            workspace.mkdir(mode=0o700)
+            registry.mkdir(mode=0o700, parents=True)
+            shutil.copyfile(target / CODER_PACKAGE / "module.yaml", registry / "module.yaml")
         profile = {"image": CODER_JOB_PREFIX + row["coder_job_manifest"],
                    "argv": ["python3", "-I", "-B", "main.py"], "timeout_seconds": 30,
                    "cpu": 1, "memory_mb": 512, "pids": 64, "tmp_mb": 64, "output_limit_bytes": 262144}
@@ -1387,7 +1829,7 @@ class Driver:
             "BUNKER_MODULE_SIGNING_KEY": base64.urlsafe_b64encode(key).decode("ascii").rstrip("="),
             "CODER_STORAGE_DIR": str(state), "CODER_DATABASE_URL": "sqlite:///" + str(state / "coder.db"),
             "CODER_WORKSPACE_ROOTS_JSON": json.dumps({"rc19-test": str(workspace)}),
-            "CODER_WORKSPACE_ACL_JSON": json.dumps({"rc19-test": [row["workspace_user"]]}),
+            "CODER_WORKSPACE_ACL_JSON": json.dumps({"rc19-test": [self.expand(row["workspace_user"], row, ports)]}),
             "CODER_LISTEN_HOST": "127.0.0.1", "CODER_LISTEN_PORT": str(row["port"]),
             "CODER_SANDBOX_BACKEND": "oci", "CODER_SANDBOX_RUNTIME": "podman",
             "CODER_RUNTIME_PROFILES_JSON": json.dumps({"python-run": profile}),
@@ -1415,7 +1857,10 @@ class Driver:
         store_id = row["id"] + "-store"
         store = {**row["store"], "id": store_id, "port": row["store_port"],
                  **{key: row[key] for key in ("image", "uid", "gid")}}
-        (self.root / "state" / store_id).mkdir(mode=0o700, exist_ok=True)
+        if self.full_resume:
+            owned_state_dir(self.state_root / store_id)
+        else:
+            (self.state_root / store_id).mkdir(mode=0o700, exist_ok=True)
         store_entry = {"id": store_id, "kind": "oci", "container": "rc19-" + self.state["token"] + "-" + store_id}
         self.state["entries"][-1:] = [store_entry, entry]
         write_journal(self.root, self.state)
@@ -1423,7 +1868,8 @@ class Driver:
         store_env = {key: self.expand(value, store, ports) for key, value in store["env"].items()}
         with (self.root / "logs" / (store_id + ".log")).open("xb") as store_log:
             store_alive = self.container(store, store_entry, [], store_env, store_log,
-                                         secrets_env=private | {f"{module.upper()}_ADMIN_TOKEN": secrets.token_hex(32)})
+                                         secrets_env=private | {f"{module.upper()}_ADMIN_TOKEN":
+                                                                getattr(self, module + "_admin", None) or secrets.token_hex(32)})
         probe(store, min(self.deadline, time.monotonic() + 60), store_alive, None, status=store["status"])
         bridge_env = {key: self.expand(value, row, ports) for key, value in row["env"].items()}
         bridge_alive = self.container(row, entry, row["argv"], bridge_env, log, secrets_env=private)
@@ -1458,16 +1904,38 @@ class Driver:
         if name == "gateway":
             env["QDRANT_API_KEY"] = self.qdrant_key
             if self.state["identity"]["scope"] == "full":
+                owned_state_dir(self.chat_socket.parent)
+                info = self.chat_socket.lstat()
+                require(stat.S_ISSOCK(info.st_mode) and info.st_uid == os.geteuid()
+                        and self.chat_socket.resolve() == self.chat_socket
+                        and env.get("BUNKER_LOCAL_LLM_SOCKET") == str(self.chat_socket)
+                        and env.get("BUNKER_BOOTSTRAP_USER_ID") == self.installed_owner,
+                        "Full Gateway requires the owned native Vulkan socket and Coder bootstrap owner")
+                # Check that the actual Unix listener serves this run's selected model, not just a socket file.
+                with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as conn:
+                    conn.settimeout(min(5, max(1, self.deadline - time.monotonic())))
+                    conn.connect(str(self.chat_socket))
+                    conn.sendall(b"GET /v1/models HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+                    with http.client.HTTPResponse(conn) as reply:
+                        reply.begin()
+                        raw = reply.read(65537)
+                        require(reply.status == 200 and len(raw) <= 65536
+                                and [item["id"] for item in json.loads(raw)["data"]] == [self.state["identity"]["model"]],
+                                "native Vulkan socket does not serve the selected model")
                 env["BUNKER_MODULE_TOKEN_SECRET"] = self.module_secret
                 env["BUNKER_PROTOCOLIST_URL"] = f"http://127.0.0.1:{self.module_registry_ports[PROTOCOLIST_API]}"
                 env["BUNKER_MEMORY_URL"] = f"http://127.0.0.1:{self.module_registry_ports[MEMORY]}"
                 env["BUNKER_MEMORY_TOKEN"] = self.module_key(MEMORY_TOKEN_KEY)
                 env["BUNKER_OPENCLAW_URL"] = f"http://127.0.0.1:{self.module_registry_ports[OPENCLAW]}"
+                if self.n8n_mode == "enrolled":
+                    env["BUNKER_MODULES_DIR"] = str(self.project_n8n_registry())
+                    env["BUNKER_INSTALLED_N8N_TOOLS_ENABLED"] = "true"
                 return self.start_full_gateway(entry, [*argv, *args], cwd, env, log)
         return self.spawn(entry, [*argv, *args], cwd, env, log)
 
     def protocolist_grant_path(self):
-        return self.root / "state" / PROTOCOLIST_WORKER / PROTOCOLIST_GRANT_FILE
+        return (self.root / "private-grants" / "protocolist-model-grant" if self.full_resume
+                else self.state_root / PROTOCOLIST_WORKER / PROTOCOLIST_GRANT_FILE)
 
     def start_full_gateway(self, entry, argv, cwd, env, log):
         generation = self.state["token"]
@@ -1510,7 +1978,22 @@ class Driver:
     def container(self, row, entry, args, env, log, *, secrets_env=None):
         token = self.state["token"]
         memory = row["id"] in MEMORY_SERVICES
+        store = entry.get("store", "oci")
+        require(store == (OPENCLAW_STORE if row["id"] == OPENCLAW else "oci"), "invalid runtime OCI store")
         network = self.memory_network if memory else "none" if row["id"] == OPENCLAW else "host"
+        enrolled = self.n8n_mode == "enrolled" and row["id"] in {N8N_ENGINE, N8N_BRIDGE}
+        if enrolled:
+            network = self.n8n_network
+            env = dict(env)
+            if row["id"] == N8N_ENGINE:
+                env["N8N_LISTEN_ADDRESS"] = "0.0.0.0"
+            else:
+                env.update(LISTEN_ADDR=f"0.0.0.0:{row['port']}", N8N_BASE_URL=f"http://{N8N_ENGINE}:{self.n8n_ports[N8N_ENGINE]}",
+                           N8N_WORKFLOW_MODE="enrolled", N8N_API_KEY_FILE=N8N_FILES["api-key"],
+                           N8N_WEBHOOK_AUTH_TOKEN_FILE=N8N_FILES["webhook-authorization"], N8N_WORKFLOWS_FILE=N8N_CATALOG_TARGET)
+        elif self.n8n_mode == "admin" and row["id"] == N8N_ENGINE:
+            url = f"http://localhost:{row['port']}/"
+            env = env | {"N8N_EDITOR_BASE_URL": url, "WEBHOOK_URL": url}
         command = ["run", "--detach", "--name", entry["container"], "--label", f"{OWNER}={token}",
                    "--pull=never", "--network=" + network,
                    "--cap-drop=ALL", "--security-opt=no-new-privileges",
@@ -1522,11 +2005,27 @@ class Driver:
         elif row["id"] in {PROTOCOLIST_API, PROTOCOLIST_WORKER, MEDIA_LIBRARY}:
             command.extend(("--read-only", "--tmpfs", "/tmp:rw,noexec,nosuid,nodev,size=256m,mode=1777"))
         elif row["id"] == OPENCLAW:
+            owner_root = self.state_root / OPENCLAW
+            owner_info = owner_root.lstat()
+            cache = owner_root / "openclaw-cache"
+            require(owner_root.resolve(strict=True) == owner_root and stat.S_ISDIR(owner_info.st_mode)
+                    and owner_info.st_uid == os.geteuid() and stat.S_IMODE(owner_info.st_mode) == 0o700,
+                    "expected a private OpenClaw cache directory")
+            if self.full_resume:
+                owned_state_dir(cache)
+            else:
+                require(not os.path.lexists(cache), "expected a new private OpenClaw cache directory")
+                cache.mkdir(mode=0o700)
             command.extend(("--read-only", "--tmpfs", "/tmp:rw,noexec,nosuid,nodev,size=64m,mode=1777",
-                            "--tmpfs", "/home/node/.cache:rw,noexec,nosuid,nodev,size=1g,uid=1000,gid=1000,mode=0700"))
+                            "--mount", f"type=bind,source={cache},target={OPENCLAW_CACHE},rw"))
         elif row["id"] == MEMORY_DB:
+            socket_root = self.root / "tmp" / "postgres-socket" if self.full_resume else self.state_root / MEMORY_DB / "socket"
+            require(socket_root.parent.resolve(strict=True) == socket_root.parent and not os.path.lexists(socket_root),
+                    "expected a new private PostgreSQL socket directory")
+            socket_root.mkdir(mode=0o700)
+            # keep-id maps the owner of the private bind mount to PostgreSQL's UID/GID 999.
             command.extend(("--read-only", "--tmpfs", "/tmp:rw,noexec,nosuid,nodev,size=64m,mode=1777",
-                            "--tmpfs", "/var/run/postgresql:rw,noexec,nosuid,nodev,size=8m,uid=999,gid=999,mode=0775"))
+                            "--mount", f"type=bind,source={socket_root},target={MEMORY_DB_SOCKET},rw"))
         if row["entrypoint"] is not None:
             command.extend(("--entrypoint", row["entrypoint"]))
         for key, value in env.items():
@@ -1551,8 +2050,8 @@ class Driver:
             command.extend(("--env", credential_name))
             injected[credential_name] = self.qdrant_key
         if row["id"] == "module-geo":
-            content = self.root / "state/module-geo/content"
-            valhalla = self.root / "state/valhalla/graph"
+            content = self.state_root / "module-geo/content"
+            valhalla = self.state_root / "valhalla/graph"
             road_id, road_version, _ = GEO_PACKS[ROADS]
             command.extend(("--env", "BUNKER_MODULE_SIGNING_KEY", "--add-host", "geo-valhalla:127.0.0.1",
                             "--mount", f"type=bind,source={content},target={GEO_CONTENT},ro",
@@ -1571,20 +2070,31 @@ class Driver:
             command.extend(("--mount", f"type=bind,source={self.protocolist_grant_path()},target={PROTOCOLIST_GRANT},ro",
                             "--env", f"PROTOCOLIST_LLM_WORKER_GRANT_SHA256={self.protocolist_grant_sha}"))
         if row["id"] == MCP_ADAPTER:
-            source = self.root / "state" / MCP_ADAPTER / "connections.json"
+            source = self.state_root / MCP_ADAPTER / "connections.json"
             command.extend(("--mount", f"type=bind,source={source},target={MCP_CONFIG_TARGET},ro"))
         if row["id"] == N8N_BRIDGE:
-            source = self.root / "state" / N8N_BRIDGE / "workflows.json"
-            command.extend(("--mount", f"type=bind,source={source},target={N8N_CATALOG_TARGET},ro"))
+            if enrolled:
+                command.extend(("--publish", f"127.0.0.1:{row['port']}:{row['port']}",
+                                "--mount", f"type=bind,source={self.state_root / N8N_BRIDGE / 'bridge-data'},target=/var/lib/bunker-n8n,rw"))
+                for name, target in N8N_FILES.items():
+                    command.extend(("--mount", f"type=bind,source={self.root / 'n8n-local' / name},target={target},ro"))
+            else:
+                source = self.state_root / N8N_BRIDGE / "workflows.json"
+                command.extend(("--mount", f"type=bind,source={source},target={N8N_CATALOG_TARGET},ro"))
+        elif enrolled and row["id"] == N8N_ENGINE:
+            command.extend(("--network-alias", N8N_ENGINE))
         if row["id"] == "valhalla":
-            graph = self.root / "state" / "valhalla" / "graph"
+            graph = self.state_root / "valhalla" / "graph"
             command.extend(("--mount", f"type=bind,source={graph},target=/custom_files,ro"))
         for mount in row["mounts"]:
             kind, key = mount["source"].split(":", 1)
             if kind == "state":
                 owner = PROTOCOLIST_API if row["id"] == PROTOCOLIST_WORKER else row["id"]
-                source = self.root / "state" / owner / key
-                source.mkdir(mode=0o700, exist_ok=True)
+                source = self.state_root / owner / key
+                if self.resuming:
+                    owned_state_dir(source)
+                else:
+                    source.mkdir(mode=0o700, exist_ok=True)
                 mode = "rw"
                 if row["id"] in {MEDIA_LIBRARY, OPENCLAW}:
                     require(source.resolve(strict=True) == source and source.is_dir()
@@ -1595,7 +2105,7 @@ class Driver:
             else:
                 source, mode = self.asset(key), "ro"
             command.extend(("--mount", f"type=bind,source={source},target={mount['target']},{mode}"))
-        self.engine(*command, row["image"], *args, log=log, process_env=injected)
+        self.engine(*command, row["image"], *args, log=log, process_env=injected, store=store)
         return lambda: (self.container_status(entry) or ("", None))[0] == "running"
 
     def container_status(self, entry):
@@ -1646,7 +2156,7 @@ class Driver:
         finally:
             connection.close()
 
-    def restore_english_wiki(self, row, alive):
+    def restore_english_wiki(self, row, alive, *, restore=True):
         end = min(self.deadline, time.monotonic() + 60)
         while True:
             require(alive() and time.monotonic() < end, "owned Qdrant startup did not complete")
@@ -1655,13 +2165,18 @@ class Driver:
                 break
             except (OSError, http.client.HTTPException):
                 time.sleep(0.25)
-        require(collections == {"collections": []}, "refusing to restore into nonempty Qdrant storage")
         self.qdrant_query(row, "GET", "/collections", status=401, authenticated=False)
         base = "/collections/" + WIKI_EN_COLLECTION
-        restored = self.qdrant_query(row, "PUT", base + "/snapshots/recover?wait=true",
-                                     data={"location": "file:///mnt/index.snapshot", "priority": "snapshot",
-                                           "checksum": WIKI_EN_SNAPSHOT_SHA}, timeout=300)
-        require(restored is True, "Qdrant did not acknowledge the signed English snapshot")
+        if restore:
+            require(collections == {"collections": []}, "refusing to restore into nonempty Qdrant storage")
+            restored = self.qdrant_query(row, "PUT", base + "/snapshots/recover?wait=true",
+                                         data={"location": "file:///mnt/index.snapshot", "priority": "snapshot",
+                                               "checksum": WIKI_EN_SNAPSHOT_SHA}, timeout=300)
+            require(restored is True, "Qdrant did not acknowledge the signed English snapshot")
+        else:
+            names = {item["name"] for item in collections["collections"]}
+            require(WIKI_EN_COLLECTION in names if self.full_resume else names == {WIKI_EN_COLLECTION},
+                    "resumed installation does not have the original English Wiki collection")
         end = min(self.deadline, time.monotonic() + 180)
         while True:
             require(alive() and time.monotonic() < end, "restored Qdrant collection did not become ready")
@@ -1701,7 +2216,12 @@ class Driver:
                           self.env | {"QDRANT_API_KEY": self.qdrant_key}, log)
 
     def openclaw_grant_path(self):
-        return self.root / "state" / OPENCLAW / "model-grant"
+        return (self.root / "private-grants" / "openclaw-model-grant" if self.full_resume
+                else self.state_root / OPENCLAW / "model-grant")
+
+    def prepare_openclaw_store(self):
+        require(self.state["identity"]["scope"] == "full", "OpenClaw storage is Full-only")
+        (self.root / OPENCLAW_SCRATCH).mkdir(mode=0o700)
 
     def read_openclaw_grant(self):
         with os.fdopen(os.open(self.openclaw_grant_path(), os.O_RDONLY | os.O_NOFOLLOW), "rb") as stream:
@@ -1733,7 +2253,8 @@ class Driver:
         model = stock["model_environment"](OPENCLAW_MODEL, token, PROTOCOLIST_CONTEXT)
         require(env.keys().isdisjoint(model) and "OPENCLAW_GATEWAY_TOKEN" not in env, "foreign OpenClaw credentials")
         model.pop("BUNKER_CORE_LLM_TOKEN")
-        private = {"BUNKER_CORE_LLM_TOKEN": token, "OPENCLAW_GATEWAY_TOKEN": secrets.token_hex(32)}
+        private = {"BUNKER_CORE_LLM_TOKEN": token,
+                   "OPENCLAW_GATEWAY_TOKEN": getattr(self, "openclaw_gateway_token", None) or secrets.token_hex(32)}
         carrier = self.container(row, entry, args, env | model, log, secrets_env=private)
         relay = {"id": OPENCLAW_RELAY, "kind": "native"}
         self.state["entries"].append(relay)
@@ -1751,6 +2272,7 @@ class Driver:
         require(owned_proc(os.getpid(), self.state["token"] + "-" + OPENCLAW_RELAY), "unowned OpenClaw supervisor")
         row, = (value for value in rows if value["id"] == OPENCLAW)
         owner, = (value for value in self.state["entries"] if value["id"] == OPENCLAW)
+        require(owner.get("store") == OPENCLAW_STORE, "OpenClaw journal has the wrong OCI store")
         gateway_port, = (value["port"] for value in rows if value["id"] == "gateway")
         token = self.read_openclaw_grant()
         stock = self.load_apple_openclaw_transport()
@@ -1777,7 +2299,7 @@ class Driver:
                                      f"fetch('http://127.0.0.1:{OPENCLAW_PORT}{OPENCLAW_PROBE}',"
                                      "{redirect:'error',signal:AbortSignal.timeout(1000)})"
                                      ".then(r=>process.exit(r.status===200?0:1),()=>process.exit(1))",
-                                     allowed=(0, 1), timeout=1.5)
+                                     allowed=(0, 1), timeout=1.5, store=OPENCLAW_STORE)
                 return result.returncode == 0
             except (OSError, ValueError):
                 return False
@@ -1785,9 +2307,9 @@ class Driver:
         confirm()
         stopped = Event()
         signal.signal(signal.SIGTERM, lambda *_: stopped.set())
-        command = [*self.engine_prefix("oci"), "exec", "--interactive", owner["container"], "node", "-e", stock["GUEST"]]
+        command = [*self.engine_prefix(OPENCLAW_STORE), "exec", "--interactive", owner["container"], "node", "-e", stock["GUEST"]]
         child = subprocess.Popen(command, cwd=self.root, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                 env=self.engine_env("oci") | {OWNER_ENV: os.environ[OWNER_ENV]})
+                                 env=self.engine_env(OPENCLAW_STORE) | {OWNER_ENV: os.environ[OWNER_ENV]})
         relay = stock["Relay"](child, gateway_port, OPENCLAW_MODEL, token, confirm, confirm_gateway)
         try:
             require(relay.ready.wait(timeout=10), "Apple OpenClaw model guest did not answer")
@@ -1971,24 +2493,42 @@ class Driver:
             stock = self.load_apple_wiki_transport()
             generation = "wikipedia_gen_" + WIKI_E5_GENERATION
             collections = self.qdrant_query(qdrant, "GET", "/collections")
-            require({item["name"] for item in collections["collections"]} == {WIKI_EN_COLLECTION},
-                    "Full Wiki requires only the independently proved English snapshot at first activation")
-            self.qdrant_query(qdrant, "PUT", "/collections/" + generation,
-                              data={"vectors": {"size": 384, "distance": "Cosine", "datatype": "float16", "on_disk": True},
-                                    "hnsw_config": {"on_disk": True}, "on_disk_payload": True})
+            names = {item["name"] for item in collections["collections"]}
+            if self.full_resume:
+                require({WIKI_EN_COLLECTION, generation} <= names, "original Full Wiki collections are missing")
+                info = self.qdrant_query(qdrant, "GET", "/collections/" + generation)
+                vector = info["config"]["params"]["vectors"]
+                require(vector["size"] == 384 and vector["datatype"] == "float16" and vector["distance"] == "Cosine",
+                        "retained multilingual Wiki vector profile changed")
+            else:
+                require(names == {WIKI_EN_COLLECTION},
+                        "Full Wiki requires only the independently proved English snapshot at first activation")
+                self.qdrant_query(qdrant, "PUT", "/collections/" + generation,
+                                  data={"vectors": {"size": 384, "distance": "Cosine", "datatype": "float16", "on_disk": True},
+                                        "hnsw_config": {"on_disk": True}, "on_disk_payload": True})
             mark("scheduled")
             def contacted():
                 if status["status"] == "scheduled":
                     mark("indexing")
 
-            scope = self.root / "state" / WIKI_WORKER
+            scope = self.state_root / WIKI_WORKER
             for role in worker["archives"]:
                 if stopped.is_set():
                     break
                 lang = role.removeprefix("wiki-")
                 source = stock["Source"](self.asset(role), lang, self.manifest["assets"][role]["sha256"])
                 folder = scope / lang
-                folder.mkdir(mode=0o700)
+                if self.full_resume:
+                    result = self.retained_wiki_checkpoint(qdrant, source, folder, stock)
+                    if result is not None:
+                        status["archives"].append(result)
+                        continue
+                    if folder.exists():
+                        owned_state_dir(folder)
+                    else:
+                        folder.mkdir(mode=0o700)
+                else:
+                    folder.mkdir(mode=0o700)
                 with (self.root / "logs" / f"wiki-{lang}.log").open("xb") as log:
                     result = self.run_stock_wiki_worker(worker, source, folder, stock, qdrant, embed, stopped, log,
                                                         on_contact=contacted)
@@ -2000,14 +2540,48 @@ class Driver:
             mark("failed")
             raise
 
+    def retained_wiki_checkpoint(self, qdrant, source, folder, stock):
+        # Apple skips a completed archive only when its checkpoint and exact
+        # Qdrant provenance agree. A partial archive keeps its original cursor.
+        collection = "wikipedia_gen_" + WIKI_E5_GENERATION
+        binding = stock["WikiEmbedding"](WIKI_E5_GENERATION, WIKI_E5_MODEL, WIKI_E5_SHA, "e5")
+        tags = {"lang": source.language, "archive_sha256": source.digest, **binding.provenance()}
+        filters = {"must": [{"key": key, "match": {"value": value}} for key, value in tags.items()]}
+        count = self.qdrant_query(qdrant, "POST", f"/collections/{collection}/points/count",
+                                  data={"exact": True, "filter": filters}, timeout=60)["count"]
+        path = folder / "checkpoint.json"
+        if not os.path.lexists(path):
+            require(count == 0, "retained Wiki points have no checkpoint")
+            return None
+        owned_state_dir(folder)
+        require(not path.is_symlink(), "retained Wiki checkpoint is not canonical")
+        saved = read_json(path, limit=1 << 20)
+        require(saved.get("archive_slug") == source.slug and saved.get("zim_sha256") == source.digest
+                and saved.get("collection") == collection and saved.get("index_generation") == WIKI_E5_GENERATION
+                and saved.get("initial_start_id") == 0 and saved.get("vector_datatype") == "float16"
+                and type(saved.get("complete")) is bool
+                and all(type(saved.get(key)) is int for key in ("indexed", "next_entry_id", "total_entries"))
+                and 0 <= saved["indexed"] <= saved["next_entry_id"] <= saved["total_entries"]
+                and count >= saved["indexed"], "retained Wiki checkpoint or points differ from signed provenance")
+        if saved["complete"]:
+            require(saved["next_entry_id"] == saved["total_entries"] and count == saved["indexed"] > 0,
+                    "completed Wiki checkpoint and exact points differ")
+            return {"role_language": source.language, "archive_sha256": source.digest, "points": count,
+                    "entries": saved["total_entries"], "complete": True}
+        return None
+
     def start(self, rows):
         require(self.state["identity"]["scope"] != "full" or self.state["identity"]["model"] == OPENCLAW_MODEL,
                 "RC19 AMD OpenClaw requires the selected Gemma 4 E4B model")
         self.prepare(rows)
-        self.module_secret = secrets.token_hex(32)
-        self.qdrant_key = secrets.token_hex(32)
         if self.state["identity"]["scope"] == "full":
+            self.installation_credentials()
             self.prepare_memory_network()
+            if self.n8n_mode == "enrolled":
+                self.prepare_enrolled_n8n(rows)
+        else:
+            self.module_secret = secrets.token_hex(32)
+            self.qdrant_key = secrets.token_hex(32)
         ports = {row["id"]: row["port"] for row in rows}
         checks, entries = {}, {}
         special = lambda row: self.special_probe(row, entries[row["id"]])
@@ -2021,6 +2595,8 @@ class Driver:
             entry = {"id": name, "kind": "native"} if native else {
                 "id": name, "kind": "oci", "container": "rc19-" + self.state["token"] + "-" + name,
             }
+            if name == OPENCLAW:
+                entry["store"] = OPENCLAW_STORE
             self.state["entries"].append(entry)
             entries[name] = entry
             write_journal(self.root, self.state)
@@ -2041,11 +2617,11 @@ class Driver:
                     checks[name] = self.start_openclaw(row, entry, args, env, log)
                 elif name == N8N_ENGINE:
                     checks[name] = self.container(row, entry, args, env, log,
-                                                  secrets_env={"N8N_ENCRYPTION_KEY": secrets.token_hex(32)})
+                                                  secrets_env={"N8N_ENCRYPTION_KEY": self.n8n_key})
                 else:
                     checks[name] = self.container(row, entry, args, env, log)
             if name == "qdrant":
-                proof = self.restore_english_wiki(row, checks[name])
+                proof = self.restore_english_wiki(row, checks[name], restore=not self.resuming)
                 with (self.root / "logs/qdrant-english-restore.json").open("x", encoding="utf-8") as log:
                     json.dump(proof, log, sort_keys=True)
             elif background_wiki:
@@ -2062,6 +2638,10 @@ class Driver:
                 probe(row, min(self.deadline, time.monotonic() + 90), checks[name], None, fields=PROTOCOLIST_READY)
             elif name == MEMORY:
                 self.memory_ready(row, min(self.deadline, time.monotonic() + 90), checks[name])
+            elif self.n8n_mode == "enrolled" and name in {N8N_ENGINE, N8N_BRIDGE}:
+                self.n8n_ready(row, entry, min(self.deadline, time.monotonic() + 90), checks[name])
+            elif self.n8n_mode == "admin" and name == N8N_ENGINE:
+                self.n8n_admin_ready(row, min(self.deadline, time.monotonic() + 90), checks[name])
             elif name in UNENROLLED_HEADERS:
                 probe(row, min(self.deadline, time.monotonic() + 60), checks[name], None, status=204,
                       headers={UNENROLLED_HEADERS[name]: "unenrolled"})
@@ -2083,6 +2663,10 @@ class Driver:
                 probe(row, min(self.deadline, time.monotonic() + 5), checks[row["id"]], None, fields=PROTOCOLIST_READY)
             elif row["id"] == MEMORY:
                 self.memory_ready(row, min(self.deadline, time.monotonic() + 5), checks[row["id"]])
+            elif self.n8n_mode == "enrolled" and row["id"] in {N8N_ENGINE, N8N_BRIDGE}:
+                self.n8n_ready(row, entries[row["id"]], min(self.deadline, time.monotonic() + 5), checks[row["id"]])
+            elif self.n8n_mode == "admin" and row["id"] == N8N_ENGINE:
+                self.n8n_admin_ready(row, min(self.deadline, time.monotonic() + 5), checks[row["id"]])
             elif row["id"] in UNENROLLED_HEADERS:
                 probe(row, min(self.deadline, time.monotonic() + 5), checks[row["id"]], None, status=204,
                       headers={UNENROLLED_HEADERS[row["id"]]: "unenrolled"})
@@ -2097,6 +2681,9 @@ class Driver:
         stored = read_json(path)
         require(stored["identity"] == self.state["identity"] and stored["namespace"] == self.netns,
                 "journal owner or network namespace differs")
+        if "mount_namespace" in stored:
+            require(stored["mount_namespace"] == full_mount_identity(self.root, fresh=False),
+                    "the retained Full mount namespace differs from the start")
         self.state = stored
         for entry in reversed(self.state["entries"]):
             if entry.get("stopped"):
@@ -2104,33 +2691,35 @@ class Driver:
             if entry["kind"] == "native":
                 wiki = entry["id"] == WIKI_WORKER
                 stop_native(entry, self.state["token"] + "-" + entry["id"], 60_000 if wiki else 10_000)
-                if wiki and (self.root / "wiki-oci").is_dir():
+                if wiki and (self.storage_root / "wiki-oci").is_dir():
                     for lang in ("ru", "zh"):
                         owned = {"container": f"rc19-{self.state['token']}-wiki-{lang}", "store": "wiki-oci"}
                         if (self.container_status(owned) or ("", None))[0] == "running":
                             self.engine("stop", "--time", "3", owned["container"], store="wiki-oci")
                     require(not self.engine("ps", "--format", "{{.ID}}", store="wiki-oci").stdout.strip(),
                             "Wiki worker still running in the owned store")
-                if entry["id"] == CODER + "-worker" and (self.root / "coder-oci").is_dir():
+                if entry["id"] == CODER + "-worker" and (self.storage_root / "coder-oci").is_dir():
                     running = self.engine("ps", "--format", "{{.ID}}", store="coder-oci").stdout.strip()
                     require(not running, "Coder job still running in the owned store; refusing to discard state")
             else:
                 status = (self.container_status(entry) or ("absent", None))[0]
-                if status == "running":
+                # An interrupted podman run can leave an initialized container
+                # (created init process, but application not started). Stop it
+                # through the same owned Podman path before checking retirement.
+                if status in {"running", "initialized"}:
                     self.engine("stop", "--time", "10", entry["container"], store=entry.get("store", "oci"))
                     status = (self.container_status(entry) or ("absent", None))[0]
                 require(status in {"exited", "stopped", "created", "configured", "absent"},
                         "owned OCI service did not stop")
             entry["stopped"] = True
             write_journal(self.root, self.state)
-        for row in rows:
-            for port in service_ports(row):
-                free_port(port)
+        ports = sorted({port for row in rows for port in service_ports(row)})
+        wait_for_stopped_ports(ports, min(self.deadline, time.monotonic() + STOP_PORT_GRACE_SECONDS))
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=("start", "stop", "wiki-supervise", "mediaman-supervise", "openclaw-supervise"))
+    parser.add_argument("action", choices=("start", "resume", "stop", "wiki-supervise", "mediaman-supervise", "openclaw-supervise"))
     for key in ("prepared", "runtime", "run-id", "scope", "model", "manifest-sha256"):
         parser.add_argument("--" + key, required=True)
     args = parser.parse_args()
@@ -2144,14 +2733,23 @@ def main():
                 and runtime.stat().st_uid == os.geteuid() and stat.S_IMODE(runtime.stat().st_mode) == 0o700,
                 "expected an owned runtime directory")
         journal = read_json(runtime / "activation.json")
-        phases = {"start": {"starting"}, "stop": {"stopping"}, "wiki-supervise": {"starting", "active"},
-                  "mediaman-supervise": {"starting", "active"}, "openclaw-supervise": {"starting", "active"}}
+        phases = {"start": {"starting"}, "resume": {"resuming"}, "stop": {"stopping"}, "wiki-supervise": {"starting", "resuming", "active"},
+                  "mediaman-supervise": {"starting", "resuming", "active"}, "openclaw-supervise": {"starting", "resuming", "active"}}
         require(journal["identity"] == identity and journal["phase"] in phases[args.action],
                 "activation coordinator identity does not match")
         manifest = read_json(prepared / MANIFEST, digest=args.manifest_sha256)
         plan = read_json(prepared / PLAN, digest=manifest["assets"]["amd-service-plan"]["sha256"])
         rows = validate_plan(plan, manifest, args.scope, args.model)
-        driver = Driver(runtime, prepared, manifest, identity, netns)
+        resume_state = (resume_state_root(runtime, identity, journal, verify_completion=args.action == "resume")
+                        if "resumed_from" in journal else None)
+        driver = Driver(runtime, prepared, manifest, identity, netns, resume_state=resume_state)
+        if args.action in {"start", "resume"}:
+            driver.n8n_mode = journal.get("n8n_mode", "unenrolled")
+            require(driver.n8n_mode in {"unenrolled", "admin", "enrolled"}
+                    and (identity["scope"] == "full" or driver.n8n_mode == "unenrolled"), "invalid n8n activation mode")
+            if driver.n8n_mode == "enrolled":
+                require(args.action == "resume", "enrollment requires a stopped Full")
+                driver.n8n_enrollment = read_n8n_config(runtime / "n8n-config.private.json")
         if args.action == "wiki-supervise":
             driver.supervise_wiki(rows)
             return
@@ -2161,12 +2759,16 @@ def main():
         if args.action == "openclaw-supervise":
             driver.supervise_openclaw(rows)
             return
-        healthy = driver.start(rows) if args.action == "start" else []
+        healthy = driver.start(rows) if args.action != "stop" else []
         if args.action == "stop":
             driver.stop(rows)
+            if args.scope == "full" and journal.get("first_failure") is None:
+                driver.assert_full_stores_idle()
+                write_journal(runtime, full_storage_identity(driver.state_root), "full-storage.json")
+                write_journal(runtime, full_oci_identity(driver.storage_root), "full-oci.json")
         print(json.dumps({"schema": PROTOCOL, "identity": identity, "healthy_services": healthy,
-                          "result": "ready" if args.action == "start" else "stopped"}))
-    except (OSError, ValueError, KeyError, TypeError, RuntimeError, subprocess.SubprocessError, tarfile.TarError) as err:
+                          "result": "stopped" if args.action == "stop" else "ready"}))
+    except (OSError, ValueError, KeyError, TypeError, RuntimeError, subprocess.SubprocessError, tarfile.TarError, sqlite3.Error) as err:
         parser.exit(2, f"AMD service driver refused: {err}\n")
 
 

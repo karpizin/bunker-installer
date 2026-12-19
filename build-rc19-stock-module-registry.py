@@ -18,7 +18,9 @@ def build(definitions, aura_unenrolled):
         path = aura_unenrolled if role == "aura-home" else definitions / role / filename
         raw = path.read_bytes()
         rows[role] = {"sha256": sha256(raw).hexdigest(), "text": raw.decode("utf-8")}
-    document = {"schema": D["REGISTRY_SCHEMA"], "modules": rows}
+    raw = (definitions / "n8n" / "module.yaml").read_bytes()
+    document = {"schema": D["REGISTRY_SCHEMA"], "modules": rows,
+                "n8n_enrolled": {"sha256": sha256(raw).hexdigest(), "text": raw.decode("utf-8")}}
     dummy_ports = {service: 18080 + i for i, (service, _, _) in enumerate(D["STOCK_GATEWAY_ROUTES"].values())}
     D["render_module_registry"](document, dummy_ports)
     return document

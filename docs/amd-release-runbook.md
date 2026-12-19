@@ -135,6 +135,42 @@ partial files. Do not retry until the cause changes and do not sign any
 outputs of a nonzero exit. There is no signing or installation step in
 this command.
 
+For an unsigned build on the producer volume, add `--hardlink-payload`
+to stage the 70 assets without copying their bytes. The owned input
+files and new private media directory must share a filesystem. The
+command refuses symlinks, never falls back to copying, verifies each
+linked file against its SHA-256, and hashes the resulting media again
+for the manifest. The linked paths share inodes with their sources:
+keep both trees read-only in use; never edit, chmod, or chown linked
+payload files in place. Use copy mode for a separately managed physical
+medium or transfer to another filesystem.
+
+After ENOSPC in staging, reuse the successful handoff rather than
+rebuilding n8n. Use the same command and frozen inputs with a **new**
+`WORK`, plus `--hardlink-payload --resume-work "$PRIOR_WORK"
+--handoff-sha256 "$REVIEWED_HANDOFF_SHA256"`. The new run rechecks the
+Wiki completion, prior refusal, independently reviewed handoff digest,
+qualified bridge receipts, and actual assets under the shared lock. It
+does not reuse or write into the partial media tree. Keep the prior
+refusal and all handoff and repair evidence.
+
+For the RC19 Protocolist source permissions refusal, keep the original
+archive and use `repair-rc19-protocolist-carrier.py` to append the
+permissions-only layer. The repair never starts the image, preserves the
+runtime user and parent layers, and grants group 999 access only to the
+two affected source packages. Layer in the reviewed language and deadline
+backport with `build-rc19-protocolist-summary-carrier.py`; that tool checks
+the exact source export, original file bytes, and per-file permissions
+before adding the three source files. Verify the repaired API and worker as UID
+999 in isolation with the pinned recording, a real Gemma 4 E4B summary,
+explicit English, the report deadline, the 16,384/4,096 budgets, and an
+owned stop. Only then run
+`reassemble-rc19-amd64-protocolist.py` with that run's receipt, the
+reviewed prior handoff digest, and a fresh work directory on the same
+filesystem. The rebuild permits only the Protocolist carrier and its two
+service image bindings to change, checks all 70 inputs, and writes
+unsigned media without copying those payload bytes.
+
 The same build steps can be run separately when diagnosing a refusal:
 
 After the RC19 n8n repair and pair check pass, run the preparation command
