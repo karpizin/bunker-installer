@@ -153,6 +153,9 @@ MCP_CONFIG_TARGET = "/etc/bunker-mcp/connections.json"
 N8N_ENGINE = "n8n-engine"
 N8N_BRIDGE = "module-n8n"
 N8N_CATALOG_TARGET = "/etc/bunker-n8n/workflows.json"
+N8N_ENROLLED_PIN = "2728e653971cb3efa31fc7d70386816bb52d1676fa046ddf6d84471489b49e33"
+N8N_CONFIG_SCHEMA = "bunker.macos-full-n8n/v1"
+N8N_FILES = {name: "/etc/bunker-n8n/" + name for name in ("workflows.json", "api-key", "webhook-authorization")}
 UNENROLLED_HEADERS = {AURA: "X-Bunker-Aura-State", MCP_ADAPTER: "X-Bunker-MCP-State",
                       N8N_BRIDGE: "X-Bunker-N8N-State"}
 REGISTRY_ROLE = "full-module-registry"
@@ -354,8 +357,19 @@ def wiki_bindings(assets, selected, scope):
     return mounts
 
 
+def enrolled_n8n_definition(document, port):
+    row = document.get("n8n_enrolled")
+    require(type(row) is dict and set(row) == {"sha256", "text"} and isinstance(row["text"], str),
+            "signed enrolled n8n definition is missing")
+    raw = row["text"].encode("utf-8")
+    address = b"  endpoint: http://bunker-module-n8n:8096\n"
+    require(row["sha256"] == N8N_ENROLLED_PIN == hashlib.sha256(raw).hexdigest()
+            and len(raw) == 3934 and raw.count(address) == 1, "enrolled n8n definition differs from Apple source")
+    return raw.replace(address, f"  endpoint: http://127.0.0.1:{port}\n".encode("ascii"))
+
+
 def render_module_registry(document, ports):
-    require(type(document) is dict and set(document) == {"schema", "modules"}
+    require(type(document) is dict and set(document) in ({"schema", "modules"}, {"schema", "modules", "n8n_enrolled"})
             and document["schema"] == REGISTRY_SCHEMA and type(document["modules"]) is dict
             and document["modules"].keys() == STOCK_GATEWAY_ROUTES.keys(), "incomplete signed stock module registry")
     rendered, bound = {}, set()
@@ -382,7 +396,63 @@ def render_module_registry(document, ports):
                     f"unexpected signed Gateway endpoint field: {role}")
             raw = raw.replace(old, f"  endpoint: http://127.0.0.1:{target}\n".encode("ascii"))
         rendered[role] = raw
+    if "n8n_enrolled" in document:
+        enrolled_n8n_definition(document, ports[N8N_BRIDGE])
     return rendered
+
+
+def read_n8n_config(path):
+    require(path.is_absolute() and path.resolve(strict=True) == path, "n8n enrollment requires a canonical private file")
+    with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as stream:
+        before = os.fstat(stream.fileno())
+        require(stat.S_ISREG(before.st_mode) and before.st_uid == os.geteuid() and stat.S_IMODE(before.st_mode) == 0o600
+                and before.st_nlink == 1 and 0 < before.st_size <= 256 << 10, "n8n enrollment must be an owner-only file")
+        raw = stream.read((256 << 10) + 1)
+        after = os.fstat(stream.fileno())
+        require(len(raw) == before.st_size and (before.st_mtime_ns, before.st_ctime_ns) ==
+                (after.st_mtime_ns, after.st_ctime_ns), "n8n enrollment changed during read")
+    return parse_n8n_config(raw)
+
+
+def parse_n8n_config(raw):
+    # Same enrollment schema and validation as the accepted Apple Full runner.
+    def unique(pairs):
+        row = dict(pairs)
+        require(len(row) == len(pairs), "duplicate n8n enrollment field")
+        return row
+
+    try:
+        row = json.loads(raw, object_pairs_hook=unique)
+    except (UnicodeError, json.JSONDecodeError):
+        raise ValueError("invalid n8n enrollment JSON") from None
+    require(type(row) is dict and row.keys() == {"schema", "api_key", "webhook_authorization", "workflows"}
+            and row["schema"] == N8N_CONFIG_SCHEMA, "invalid n8n enrollment fields")
+    api, auth, flows = row["api_key"], row["webhook_authorization"], row["workflows"]
+    require(type(api) is str and re.fullmatch(r"[A-Za-z0-9._~-]{16,2048}", api)
+            and type(auth) is str and re.fullmatch(r"(?:Bearer )?[A-Za-z0-9._~-]{16,2048}", auth),
+            "n8n requires an API key and a private webhook authorization value")
+    require(type(flows) is list and 1 <= len(flows) <= 100, "n8n requires an explicit nonempty workflow allowlist")
+    fields = {"alias", "display_name", "description", "workflow_id", "webhook_path"}
+    options = {"timeout_seconds": (1, 120), "max_input_bytes": (2, 65536)}
+    seen, paths = set(), set()
+    for flow in flows:
+        require(type(flow) is dict and fields <= flow.keys() <= fields | options.keys(), "invalid n8n workflow fields")
+        for name, limit in (("display_name", 128), ("description", 512)):
+            value = flow[name]
+            require(type(value) is str and value.strip() == value and value.isprintable()
+                    and 0 < len(value.encode()) <= limit, "invalid n8n workflow metadata")
+        alias, webhook = flow["alias"], flow["webhook_path"]
+        require(type(alias) is str and re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,63}", alias) and alias not in seen
+                and type(flow["workflow_id"]) is str and re.fullmatch(r"[A-Za-z0-9_-]{1,128}", flow["workflow_id"])
+                and type(webhook) is str and len(webhook) <= 256 and re.fullmatch(r"/webhook/(?:[A-Za-z0-9_-]+/)*[A-Za-z0-9_-]+", webhook)
+                and webhook not in paths, "invalid or duplicate n8n workflow alias, ID or production webhook")
+        for name, (minimum, maximum) in options.items():
+            require(name not in flow or type(flow[name]) is int and minimum <= flow[name] <= maximum,
+                    "n8n workflow limit is out of bounds")
+        seen.add(alias)
+        paths.add(webhook)
+    return {"workflows.json": json.dumps({"workflows": flows}, ensure_ascii=True).encode("ascii"),
+            "api-key": api.encode("ascii"), "webhook-authorization": auth.encode("ascii")}
 
 
 def wiki_e5_service(port, image):
@@ -648,7 +718,8 @@ def validate_profile(rows, manifest, scope, model):
                     and row["expand_bytes"] >= sum(ROUTE_MEMBERS.values()),
                     "Valhalla must serve the selected signed road graph, not build tiles")
         if name == "gateway":
-            private_env = {"BUNKER_MODULE_TOKEN_SECRET", "BUNKER_PROTOCOLIST_URL", "BUNKER_OPENCLAW_URL", "BUNKER_LLM_CLIENTS"}
+            private_env = {"BUNKER_MODULE_TOKEN_SECRET", "BUNKER_PROTOCOLIST_URL", "BUNKER_OPENCLAW_URL", "BUNKER_LLM_CLIENTS",
+                           "BUNKER_INSTALLED_N8N_TOOLS_ENABLED"}
             if scope == "full":
                 private_env |= {"BUNKER_FULL_WORKER_FENCE", "BUNKER_LLM_CLIENTS", "BUNKER_MEMORY_URL", "BUNKER_MEMORY_TOKEN"}
             require(private_env.isdisjoint(env),
@@ -1289,6 +1360,8 @@ class Driver:
                     "XDG_RUNTIME_DIR": str(runtime / "xdg-run"), "XDG_CONFIG_HOME": str(runtime / "xdg-config"),
                     "XDG_DATA_HOME": str(runtime / "xdg-data"), "TMPDIR": str(runtime / "tmp")}
         self.deadline = time.monotonic() + manifest["activation"]["profiles"][identity["scope"]]["timeout_seconds"]
+        self.n8n_mode = "unenrolled"
+        self.n8n_enrollment = None
 
     def engine_prefix(self, store):
         require(store in {"oci", OPENCLAW_STORE} or store in SYSTEMD_OCI_STORES, "unknown private OCI store")
@@ -1538,12 +1611,76 @@ class Driver:
         path = self.state_root / N8N_BRIDGE / "workflows.json"
         with path.open("xb") as output:
             output.write(b'{"workflows":[]}\n')
+        (path.parent / "bridge-data").mkdir(mode=0o700)
+
+    def prepare_enrolled_n8n(self, rows):
+        require(self.full_resume and self.n8n_enrollment is not None, "n8n enrollment requires an existing Full installation")
+        self.n8n_ports = {row["id"]: row["port"] for row in rows if row["id"] in {N8N_ENGINE, N8N_BRIDGE}}
+        require(len(self.n8n_ports) == 2, "incomplete n8n topology")
+        owned_state_dir(self.state_root / N8N_BRIDGE / "bridge-data")
+        root = self.root / "n8n-local"
+        root.mkdir(mode=0o700)
+        for name, raw in self.n8n_enrollment.items():
+            with os.fdopen(os.open(root / name, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o400), "wb") as stream:
+                stream.write(raw)
+        self.n8n_network = f"rc19-{self.state['token']}-n8n"
+        self.engine("network", "create", "--driver=bridge", "--internal", "--label", f"{OWNER}={self.state['token']}", self.n8n_network)
+        network, = json.loads(self.engine("network", "inspect", self.n8n_network).stdout)
+        require(network["name"] == self.n8n_network and network["driver"] == "bridge" and network["internal"] is True
+                and network["dns_enabled"] is True and network["labels"].get(OWNER) == self.state["token"],
+                "n8n enrollment requires its owned internal network")
+
+    def project_n8n_registry(self):
+        # Keep the retained installation registry unchanged; only the new Gateway sees the opted-in definition.
+        source = self.state_root / "gateway/modules"
+        target = self.root / "n8n-registry"
+        target.mkdir(mode=0o700)
+        for name in sorted(set(STOCK_GATEWAY_ROUTES) | {"coder"}):
+            raw = self.n8n_definition if name == "n8n" else (owned_state_dir(source / name) / "module.yaml").read_bytes()
+            folder = target / name
+            folder.mkdir(mode=0o700)
+            (folder / "module.yaml").write_bytes(raw)
+        return target
+
+    def n8n_ready(self, row, entry, deadline, alive):
+        if row["id"] == N8N_ENGINE:
+            script = ("Promise.all(['/healthz/readiness','/rest/settings'].map(path=>"
+                      "fetch('http://127.0.0.1:'+process.argv[1]+path))).then(rows=>"
+                      "process.exit(rows.every(r=>r.ok)?0:1),()=>process.exit(1))")
+            while time.monotonic() < deadline:
+                require(alive(), "owned n8n engine exited before readiness")
+                if self.engine("exec", entry["container"], "node", "-e", script, str(row["port"]), allowed=(0, 1)).returncode == 0:
+                    return
+                time.sleep(0.25)
+            raise ValueError("owned n8n engine readiness timed out")
+        probe(row | {"probe": "/health"}, deadline, alive, None, status=204)
+        # As in the Apple health check, prove the actual key can read the local engine.
+        upstream = f"http://{N8N_ENGINE}:{self.n8n_ports[N8N_ENGINE]}/api/v1/workflows?limit=1"
+        while time.monotonic() < deadline:
+            require(alive(), "owned n8n bridge exited during authenticated readiness")
+            result = self.engine("exec", entry["container"], "/bin/sh", "-ec",
+                                 'wget -S -O /dev/null --header="X-N8N-API-KEY: $(cat /etc/bunker-n8n/api-key)" "$1"',
+                                 "probe", upstream, allowed=(0, 1))
+            if result.returncode == 0:
+                return
+            # A route that is not yet registered is transient; do not retry an invalid key.
+            codes = re.findall(r"HTTP/\d(?:\.\d)?\s+(\d{3})\b", result.stderr)
+            require(codes and codes[-1] in {"404", "503"}, "n8n authenticated readiness refused: HTTP " + (codes[-1] if codes else "unknown"))
+            time.sleep(0.25)
+        raise ValueError("n8n authenticated readiness timed out")
+
+    def n8n_admin_ready(self, row, deadline, alive):
+        # n8n readiness can precede REST registration during the first migrations.
+        probe(row, deadline, alive, None)
+        probe(row | {"probe": "/rest/settings"}, deadline, alive, None)
 
     def prepare_module_registry(self, ports):
         self.module_registry_ports = dict(ports)
         pinned = self.manifest["assets"][REGISTRY_ROLE]["sha256"]
         document = read_json(self.asset(REGISTRY_ROLE), limit=1 << 20, digest=pinned)
         definitions = render_module_registry(document, ports)
+        if self.n8n_mode == "enrolled":
+            self.n8n_definition = enrolled_n8n_definition(document, ports[N8N_BRIDGE])
         root = self.state_root / "gateway/modules"
         if self.full_resume:
             owned_state_dir(root)
@@ -1790,6 +1927,9 @@ class Driver:
                 env["BUNKER_MEMORY_URL"] = f"http://127.0.0.1:{self.module_registry_ports[MEMORY]}"
                 env["BUNKER_MEMORY_TOKEN"] = self.module_key(MEMORY_TOKEN_KEY)
                 env["BUNKER_OPENCLAW_URL"] = f"http://127.0.0.1:{self.module_registry_ports[OPENCLAW]}"
+                if self.n8n_mode == "enrolled":
+                    env["BUNKER_MODULES_DIR"] = str(self.project_n8n_registry())
+                    env["BUNKER_INSTALLED_N8N_TOOLS_ENABLED"] = "true"
                 return self.start_full_gateway(entry, [*argv, *args], cwd, env, log)
         return self.spawn(entry, [*argv, *args], cwd, env, log)
 
@@ -1841,6 +1981,19 @@ class Driver:
         store = entry.get("store", "oci")
         require(store == (OPENCLAW_STORE if row["id"] == OPENCLAW else "oci"), "invalid runtime OCI store")
         network = self.memory_network if memory else "none" if row["id"] == OPENCLAW else "host"
+        enrolled = self.n8n_mode == "enrolled" and row["id"] in {N8N_ENGINE, N8N_BRIDGE}
+        if enrolled:
+            network = self.n8n_network
+            env = dict(env)
+            if row["id"] == N8N_ENGINE:
+                env["N8N_LISTEN_ADDRESS"] = "0.0.0.0"
+            else:
+                env.update(LISTEN_ADDR=f"0.0.0.0:{row['port']}", N8N_BASE_URL=f"http://{N8N_ENGINE}:{self.n8n_ports[N8N_ENGINE]}",
+                           N8N_WORKFLOW_MODE="enrolled", N8N_API_KEY_FILE=N8N_FILES["api-key"],
+                           N8N_WEBHOOK_AUTH_TOKEN_FILE=N8N_FILES["webhook-authorization"], N8N_WORKFLOWS_FILE=N8N_CATALOG_TARGET)
+        elif self.n8n_mode == "admin" and row["id"] == N8N_ENGINE:
+            url = f"http://localhost:{row['port']}/"
+            env = env | {"N8N_EDITOR_BASE_URL": url, "WEBHOOK_URL": url}
         command = ["run", "--detach", "--name", entry["container"], "--label", f"{OWNER}={token}",
                    "--pull=never", "--network=" + network,
                    "--cap-drop=ALL", "--security-opt=no-new-privileges",
@@ -1920,8 +2073,16 @@ class Driver:
             source = self.state_root / MCP_ADAPTER / "connections.json"
             command.extend(("--mount", f"type=bind,source={source},target={MCP_CONFIG_TARGET},ro"))
         if row["id"] == N8N_BRIDGE:
-            source = self.state_root / N8N_BRIDGE / "workflows.json"
-            command.extend(("--mount", f"type=bind,source={source},target={N8N_CATALOG_TARGET},ro"))
+            if enrolled:
+                command.extend(("--publish", f"127.0.0.1:{row['port']}:{row['port']}",
+                                "--mount", f"type=bind,source={self.state_root / N8N_BRIDGE / 'bridge-data'},target=/var/lib/bunker-n8n,rw"))
+                for name, target in N8N_FILES.items():
+                    command.extend(("--mount", f"type=bind,source={self.root / 'n8n-local' / name},target={target},ro"))
+            else:
+                source = self.state_root / N8N_BRIDGE / "workflows.json"
+                command.extend(("--mount", f"type=bind,source={source},target={N8N_CATALOG_TARGET},ro"))
+        elif enrolled and row["id"] == N8N_ENGINE:
+            command.extend(("--network-alias", N8N_ENGINE))
         if row["id"] == "valhalla":
             graph = self.state_root / "valhalla" / "graph"
             command.extend(("--mount", f"type=bind,source={graph},target=/custom_files,ro"))
@@ -2416,6 +2577,8 @@ class Driver:
         if self.state["identity"]["scope"] == "full":
             self.installation_credentials()
             self.prepare_memory_network()
+            if self.n8n_mode == "enrolled":
+                self.prepare_enrolled_n8n(rows)
         else:
             self.module_secret = secrets.token_hex(32)
             self.qdrant_key = secrets.token_hex(32)
@@ -2475,6 +2638,10 @@ class Driver:
                 probe(row, min(self.deadline, time.monotonic() + 90), checks[name], None, fields=PROTOCOLIST_READY)
             elif name == MEMORY:
                 self.memory_ready(row, min(self.deadline, time.monotonic() + 90), checks[name])
+            elif self.n8n_mode == "enrolled" and name in {N8N_ENGINE, N8N_BRIDGE}:
+                self.n8n_ready(row, entry, min(self.deadline, time.monotonic() + 90), checks[name])
+            elif self.n8n_mode == "admin" and name == N8N_ENGINE:
+                self.n8n_admin_ready(row, min(self.deadline, time.monotonic() + 90), checks[name])
             elif name in UNENROLLED_HEADERS:
                 probe(row, min(self.deadline, time.monotonic() + 60), checks[name], None, status=204,
                       headers={UNENROLLED_HEADERS[name]: "unenrolled"})
@@ -2496,6 +2663,10 @@ class Driver:
                 probe(row, min(self.deadline, time.monotonic() + 5), checks[row["id"]], None, fields=PROTOCOLIST_READY)
             elif row["id"] == MEMORY:
                 self.memory_ready(row, min(self.deadline, time.monotonic() + 5), checks[row["id"]])
+            elif self.n8n_mode == "enrolled" and row["id"] in {N8N_ENGINE, N8N_BRIDGE}:
+                self.n8n_ready(row, entries[row["id"]], min(self.deadline, time.monotonic() + 5), checks[row["id"]])
+            elif self.n8n_mode == "admin" and row["id"] == N8N_ENGINE:
+                self.n8n_admin_ready(row, min(self.deadline, time.monotonic() + 5), checks[row["id"]])
             elif row["id"] in UNENROLLED_HEADERS:
                 probe(row, min(self.deadline, time.monotonic() + 5), checks[row["id"]], None, status=204,
                       headers={UNENROLLED_HEADERS[row["id"]]: "unenrolled"})
@@ -2572,6 +2743,13 @@ def main():
         resume_state = (resume_state_root(runtime, identity, journal, verify_completion=args.action == "resume")
                         if "resumed_from" in journal else None)
         driver = Driver(runtime, prepared, manifest, identity, netns, resume_state=resume_state)
+        if args.action in {"start", "resume"}:
+            driver.n8n_mode = journal.get("n8n_mode", "unenrolled")
+            require(driver.n8n_mode in {"unenrolled", "admin", "enrolled"}
+                    and (identity["scope"] == "full" or driver.n8n_mode == "unenrolled"), "invalid n8n activation mode")
+            if driver.n8n_mode == "enrolled":
+                require(args.action == "resume", "enrollment requires a stopped Full")
+                driver.n8n_enrollment = read_n8n_config(runtime / "n8n-config.private.json")
         if args.action == "wiki-supervise":
             driver.supervise_wiki(rows)
             return

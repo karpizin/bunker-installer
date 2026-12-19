@@ -1010,6 +1010,93 @@ class TestServicePlan(unittest.TestCase):
                 self.assertEqual(bridge_call.kwargs["process_env"], {"BUNKER_MODULE_SIGNING_KEY": driver.module_key("n8n")})
                 self.assertIn("--read-only", bridge_call.args)
 
+    def test_n8n_enrollment_uses_stock_allowlist_and_private_files(self):
+        flow = {"alias": "qa-receipt", "display_name": "QA receipt", "description": "Local fixture",
+                "workflow_id": "test-1", "webhook_path": "/webhook/qa-receipt"}
+        data = {"schema": D["N8N_CONFIG_SCHEMA"], "api_key": "a" * 32,
+                "webhook_authorization": "Bearer " + "b" * 32, "workflows": [flow]}
+        result = D["parse_n8n_config"](json.dumps(data).encode())
+        self.assertEqual(json.loads(result["workflows.json"]), {"workflows": [flow]})
+        self.assertEqual(result["api-key"], b"a" * 32)
+        for invalid in ([], [flow, flow], [flow | {"webhook_path": "https://external.example/"}],
+                        [flow | {"timeout_seconds": True}]):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                D["parse_n8n_config"](json.dumps(data | {"workflows": invalid}).encode())
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp).resolve() / "config.json"
+            path.write_text(json.dumps(data))
+            path.chmod(0o644)
+            with self.assertRaisesRegex(ValueError, "owner-only"):
+                D["read_n8n_config"](path)
+            path.chmod(0o600)
+            self.assertEqual(D["read_n8n_config"](path), result)
+
+    def test_n8n_admin_waits_for_editor_routes_after_engine_readiness(self):
+        plan, manifest = fixture()
+        row = next(r for r in plan["profiles"]["full"] if r["id"] == D["N8N_ENGINE"])
+        driver = D["Driver"](Path("/component"), Path("/media"), manifest, {"scope": "full"}, "owned-test")
+        with patch.dict(G, {"probe": Mock()}) as namespace:
+            driver.n8n_admin_ready(row, 100, lambda: True)
+            self.assertEqual([call.args[0]["probe"] for call in namespace["probe"].call_args_list],
+                             ["/healthz/readiness", "/rest/settings"])
+
+    def test_enrolled_n8n_waits_for_route_registration_but_refuses_bad_key(self):
+        plan, manifest = fixture()
+        bridge = next(r for r in plan["profiles"]["full"] if r["id"] == D["N8N_BRIDGE"])
+        driver = D["Driver"](Path("/component"), Path("/media"), manifest, {"scope": "full"}, "owned-test")
+        driver.n8n_ports = {D["N8N_ENGINE"]: 18096}
+        entry = {"container": "test-bridge"}
+        with patch.dict(G, {"probe": Mock(), "time": SimpleNamespace(monotonic=lambda: 10, sleep=Mock())}):
+            with patch.object(driver, "engine", side_effect=[SimpleNamespace(returncode=1, stderr="HTTP/1.1 404 Not Found"),
+                                                             SimpleNamespace(returncode=0, stderr="HTTP/1.1 200 OK")]) as engine:
+                driver.n8n_ready(bridge, entry, 100, lambda: True)
+                self.assertEqual(engine.call_count, 2)
+            with patch.object(driver, "engine", return_value=SimpleNamespace(returncode=1, stderr="HTTP/1.1 401 Unauthorized")) as engine:
+                with self.assertRaisesRegex(ValueError, "HTTP 401"):
+                    driver.n8n_ready(bridge, entry, 100, lambda: True)
+                self.assertEqual(engine.call_count, 1)
+
+    def test_enrolled_n8n_engine_is_not_published_and_bridge_uses_file_secrets(self):
+        plan, manifest = fixture()
+        engine, bridge = [row for row in plan["profiles"]["full"] if row["id"] in
+                          {D["N8N_ENGINE"], D["N8N_BRIDGE"]}]
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            origin = root / "original" / "state"
+            driver = D["Driver"](root, root, manifest, {"scope": "full"}, "owned-test", resume_state=origin)
+            driver.module_secret = "fake-module-secret"
+            driver.n8n_mode = "enrolled"
+            driver.n8n_ports = {row["id"]: row["port"] for row in (engine, bridge)}
+            driver.n8n_network = "owned-private-n8n"
+            (origin / "n8n-engine/n8n-data").mkdir(parents=True, mode=0o700)
+            (origin / "module-n8n/bridge-data").mkdir(parents=True, mode=0o700)
+            with patch.object(driver, "engine") as podman:
+                for row in (engine, bridge):
+                    env = {key: driver.expand(value, row, driver.n8n_ports) for key, value in row["env"].items()}
+                    driver.container(row, {"container": row["id"]}, [], env, None)
+                engine_call, bridge_call = podman.call_args_list
+                self.assertIn("--network=owned-private-n8n", engine_call.args)
+                self.assertNotIn("--publish", engine_call.args)
+                self.assertIn("N8N_LISTEN_ADDRESS=0.0.0.0", engine_call.args)
+                self.assertIn("--network=owned-private-n8n", bridge_call.args)
+                self.assertIn(f"127.0.0.1:{bridge['port']}:{bridge['port']}", bridge_call.args)
+                self.assertIn(f"N8N_BASE_URL=http://n8n-engine:{engine['port']}", bridge_call.args)
+                self.assertIn("N8N_WORKFLOW_MODE=enrolled", bridge_call.args)
+                self.assertIn("N8N_API_KEY_FILE=/etc/bunker-n8n/api-key", bridge_call.args)
+                self.assertIn(f"type=bind,source={origin / 'module-n8n/bridge-data'},target=/var/lib/bunker-n8n,rw", bridge_call.args)
+                self.assertIn(f"type=bind,source={root / 'n8n-local/api-key'},target=/etc/bunker-n8n/api-key,ro", bridge_call.args)
+
+    def test_enrolled_definition_requires_exact_apple_pin(self):
+        raw = b"id: n8n\nruntime:\n  endpoint: http://bunker-module-n8n:8096\n#"
+        raw += b"x" * (3934 - len(raw))
+        digest = hashlib.sha256(raw).hexdigest()
+        doc = {"n8n_enrolled": {"sha256": digest, "text": raw.decode()}}
+        with patch.dict(G, {"N8N_ENROLLED_PIN": digest}):
+            self.assertIn(b"endpoint: http://127.0.0.1:18097", D["enrolled_n8n_definition"](doc, 18097))
+            changed = raw[:-1] + b"y"
+            with self.assertRaisesRegex(ValueError, "differs from Apple"):
+                D["enrolled_n8n_definition"]({"n8n_enrolled": {"text": changed.decode(), "sha256": hashlib.sha256(changed).hexdigest()}}, 18097)
+
     def test_stock_registry_changes_only_endpoint_and_rejects_enrolled_variants(self):
         definitions, ports = {}, {}
         for i, (name, (service, alias, port)) in enumerate(D["STOCK_GATEWAY_ROUTES"].items()):

@@ -561,4 +561,30 @@ checkpoint agree; a partial archive retains its original checkpoint.
 Do not treat old Full runs without these clean-stop and installation records
 as resume-capable. Verify a same-candidate Full stop and resume with the
 original account, chat, documents, module data, Geo workspace and unchanged
-completed Wiki checkpoints before accepting F20.
+Wiki checkpoints before accepting F20. Verify background indexing starts or
+continues from the retained cursor; completion is not an acceptance gate.
+
+### Local n8n enrollment (Full only)
+
+The signed registry contains the exact Apple enrolled definition alongside
+the default unenrolled definition. Default Full remains unenrolled; the
+owner explicitly selects `--n8n-admin` on a fresh Full or a clean Full
+resume to provision the local workflow through the editor on its owned
+loopback port. No external accounts or workflows are provisioned by the
+installer. Stop that generation normally, then resume with a fresh run ID,
+the same prepared selection and `--n8n-config /absolute/owner-only.json`.
+Use the Apple `bunker.macos-full-n8n/v1` configuration with a private API
+key, webhook authorization and explicit workflow allowlist (mode 0600).
+The subsequent enrolled resume retains that private configuration unless
+the owner explicitly switches to admin mode or supplies a new configuration.
+
+The driver projects the signed enrolled definition into a generation-local
+registry, preserves the original state and encryption key, and mounts the
+catalog and credentials read-only. In enrolled mode the engine and bridge
+use a separate owned internal network; only the bridge is published on
+Full's loopback, not the editor. Core enables the five installed n8n tools
+only for that mode after the authenticated bridge readiness check. The
+normal approval and workflow allowlist are required; Community owner keys
+remain supported as in Apple 1.2. Verify a real single execution, approval
+and replay refusals, status tool readback without another execution, then
+normal stop. A component qualification is not an installed F10 pass.

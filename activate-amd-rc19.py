@@ -5,6 +5,7 @@ import argparse
 from contextlib import contextmanager
 import fcntl
 import http.client
+from io import BytesIO
 import json
 import os
 from pathlib import Path
@@ -77,6 +78,26 @@ def read_record(root, name):
     value = json.loads(raw, object_pairs_hook=I["TRUST"]["unique"])
     require(type(value) is dict, "invalid activation record")
     return value
+
+
+def private_n8n_input(path, state, driver):
+    require(path.is_absolute() and path.resolve(strict=True) == path, "n8n enrollment requires a canonical private file")
+    with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as stream:
+        before = os.fstat(stream.fileno())
+        require(stat.S_ISREG(before.st_mode) and before.st_uid == os.geteuid() and stat.S_IMODE(before.st_mode) == 0o600
+                and before.st_nlink == 1 and 0 < before.st_size <= 256 << 10, "n8n enrollment must be an owner-only file")
+        raw = stream.read((256 << 10) + 1)
+        after = os.fstat(stream.fileno())
+        require(len(raw) == before.st_size and (before.st_mtime_ns, before.st_ctime_ns) ==
+                (after.st_mtime_ns, after.st_ctime_ns), "n8n enrollment changed during read")
+    # Validate the exact input with the signed driver's parser before claiming a successor.
+    source = BytesIO()
+    I["verify_asset"](state, driver, source)
+    module = {"__name__": "signed_n8n_validation", "__file__": str(state / driver["path"])}
+    exec(compile(source.getvalue(), module["__file__"], "exec"), module)
+    require(callable(module.get("parse_n8n_config")), "signed driver has no n8n enrollment support")
+    module["parse_n8n_config"](raw)
+    return raw
 
 
 def invoke(action, state, run_dir, driver, identity, timeout):
@@ -154,12 +175,15 @@ def resume_source(root, identity, previous):
 
 
 def control(action, state, root, run_id, reviewed_sha, scope, model, *,
-            key_fingerprint=I["PRODUCT_KEY"], resume_from=None):
+            key_fingerprint=I["PRODUCT_KEY"], resume_from=None, n8n_admin=False, n8n_config=None):
     require(action in {"start", "resume", "stop"} and RUN_ID.fullmatch(run_id), "expected a dedicated AMD RC19 run ID")
     require((resume_from is None and action != "resume") or (
         action == "resume" and scope in {"basic", "full"} and isinstance(resume_from, str)
         and RUN_ID.fullmatch(resume_from) and resume_from != run_id
     ), "resume requires an explicit stopped run and a new run ID")
+    require(not (n8n_admin and n8n_config is not None) and
+            (not n8n_admin or scope == "full" and action in {"start", "resume"}) and
+            (n8n_config is None or scope == "full" and action == "resume"), "invalid Full n8n activation mode")
     I["check_host"]()
     state, root = private_dir(state), private_dir(root)
     require(not state.is_relative_to(root) and not root.is_relative_to(state)
@@ -184,8 +208,27 @@ def control(action, state, root, run_id, reviewed_sha, scope, model, *,
             require(active is None, "another run owns this runtime root; stop or recover it first")
             assert_ports_free(policy)
             source, origin = resume_source(root, identity, resume_from) if action == "resume" else (None, None)
+            enrollment = None
+            if source and scope == "full" and not n8n_admin and n8n_config is None:
+                if read_record(source, "activation.json").get("n8n_mode") == "enrolled":
+                    n8n_config = source / "n8n-config.private.json"
+            if n8n_admin or n8n_config is not None:
+                registry = manifest["assets"]["full-module-registry"]
+                raw = BytesIO()
+                I["verify_asset"](state, registry, raw)
+                require("n8n_enrolled" in json.loads(raw.getvalue()), "signed registry has no enrolled n8n definition")
+            if n8n_config is not None:
+                enrollment = private_n8n_input(n8n_config, state, driver)
             create_run_directory(run_dir, scope)
             journal = {"identity": identity, "phase": "resuming" if source else "starting", "first_failure": None}
+            if n8n_admin:
+                journal["n8n_mode"] = "admin"
+            elif enrollment is not None:
+                journal["n8n_mode"] = "enrolled"
+                with os.fdopen(os.open(run_dir / "n8n-config.private.json", os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600), "wb") as stream:
+                    stream.write(enrollment)
+                    stream.flush()
+                    os.fsync(stream.fileno())
             if source:
                 journal.update(resumed_from=resume_from, state_run_id=origin)
                 write_record(source, "resume-child.json", {"identity": identity})
@@ -233,10 +276,14 @@ def main():
     parser.add_argument("--scope", required=True, choices=("basic", "full"))
     parser.add_argument("--model", required=True, choices=sorted(I["MODELS"]))
     parser.add_argument("--resume-from")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--n8n-admin", action="store_true", help="explicit Full loopback editor mode")
+    mode.add_argument("--n8n-config", type=Path, help="owner-only workflow enrollment JSON for Full resume")
     args = parser.parse_args()
     try:
         print(json.dumps(control(args.action, args.prepared, args.runtime_root, args.run_id,
-                                 args.manifest_sha256, args.scope, args.model, resume_from=args.resume_from), sort_keys=True))
+                                 args.manifest_sha256, args.scope, args.model, resume_from=args.resume_from,
+                                 n8n_admin=args.n8n_admin, n8n_config=args.n8n_config), sort_keys=True))
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as err:
         parser.exit(2, f"AMD RC19 activation refused: {err}\n")
 

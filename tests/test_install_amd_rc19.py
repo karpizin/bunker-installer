@@ -29,6 +29,18 @@ def openssl(*args):
 
 
 class TestInstallAMDRC19(unittest.TestCase):
+    def test_n8n_options_are_only_full_admin_or_resume(self):
+        control = ACTIVATION["control"]
+        root = Path("/not-started")
+        for action, scope, options in (("start", "basic", {"n8n_admin": True}),
+                                       ("start", "full", {"n8n_config": root}),
+                                       ("resume", "full", {"n8n_admin": True, "n8n_config": root}),
+                                       ("stop", "full", {"n8n_admin": True})):
+            if action == "resume":
+                options = options | {"resume_from": "amd-rc19-first"}
+            with self.subTest(action=action, scope=scope), self.assertRaisesRegex(ValueError, "invalid Full n8n activation mode"):
+                control(action, root, root, "amd-rc19-test", "a" * 64, scope, MODEL, **options)
+
     def setUp(self):
         scratch = tempfile.TemporaryDirectory()
         self.addCleanup(scratch.cleanup)
