@@ -50,7 +50,7 @@ def promote(args):
     _, plan = D['authenticate'](args.controls)
     with (args.controls / 'upload.lock').open('ab') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        parts = {p['name']:p for row in plan['files'].values() for p in row.get('parts', [])}
+        parts = {p['name']:p for row in plan['files'].values() for p in D['public_parts'](row)}
         pins = list(parts.values())
         # Announce the public index last; never overwrite another release's names.
         for name in (*D['I']['TRUST_FILES'], D['SIGNATURE'], D['RELEASE']):
