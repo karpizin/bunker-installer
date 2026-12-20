@@ -59,6 +59,7 @@ MEDIA_RELAY_PORT = 18001
 MEDIA_RELAY_STATE = "mediaman-relay-status.json"
 OPENCLAW = "module-openclaw"
 OPENCLAW_CLIENT = "openclaw"
+# Historical qualification model; installed runs bind OpenClaw to their own signed selection.
 OPENCLAW_MODEL = "gemma-4-e4b-it-q6-k"
 OPENCLAW_STATE = "/home/node/.openclaw"
 OPENCLAW_CACHE = "/home/node/.cache"
@@ -2243,14 +2244,21 @@ class Driver:
         require(stock["PORT"] == OPENCLAW_MODEL_PORT, "unexpected Apple OpenClaw transport port")
         return stock
 
+    def selected_openclaw_model(self):
+        identity = self.state["identity"]
+        model = identity["model"]
+        require(identity["scope"] == "full" and isinstance(model, str)
+                and model in self.manifest["models"], "OpenClaw requires the signed selected Full model")
+        return model
+
     def start_openclaw(self, row, entry, args, env, log):
-        require(self.state["identity"]["model"] == OPENCLAW_MODEL, "OpenClaw requires the selected Gemma 4 E4B")
+        selected = self.selected_openclaw_model()
         stock = self.load_apple_openclaw_transport()
         token = secrets.token_hex(32)
         flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
         with os.fdopen(os.open(self.openclaw_grant_path(), flags, 0o400), "w", encoding="ascii") as stream:
             stream.write(token)
-        model = stock["model_environment"](OPENCLAW_MODEL, token, PROTOCOLIST_CONTEXT)
+        model = stock["model_environment"](selected, token, PROTOCOLIST_CONTEXT)
         require(env.keys().isdisjoint(model) and "OPENCLAW_GATEWAY_TOKEN" not in env, "foreign OpenClaw credentials")
         model.pop("BUNKER_CORE_LLM_TOKEN")
         private = {"BUNKER_CORE_LLM_TOKEN": token,
@@ -2266,8 +2274,9 @@ class Driver:
     def supervise_openclaw(self, rows):
         saved = read_json(self.root / JOURNAL)
         require(saved["identity"] == self.state["identity"] and saved["namespace"] == self.netns
-                and saved["identity"]["scope"] == "full" and saved["identity"]["model"] == OPENCLAW_MODEL,
+                and saved["identity"]["scope"] == "full",
                 "foreign OpenClaw supervisor invocation")
+        selected = self.selected_openclaw_model()
         self.state = saved
         require(owned_proc(os.getpid(), self.state["token"] + "-" + OPENCLAW_RELAY), "unowned OpenClaw supervisor")
         row, = (value for value in rows if value["id"] == OPENCLAW)
@@ -2310,7 +2319,7 @@ class Driver:
         command = [*self.engine_prefix(OPENCLAW_STORE), "exec", "--interactive", owner["container"], "node", "-e", stock["GUEST"]]
         child = subprocess.Popen(command, cwd=self.root, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                  env=self.engine_env(OPENCLAW_STORE) | {OWNER_ENV: os.environ[OWNER_ENV]})
-        relay = stock["Relay"](child, gateway_port, OPENCLAW_MODEL, token, confirm, confirm_gateway)
+        relay = stock["Relay"](child, gateway_port, selected, token, confirm, confirm_gateway)
         try:
             require(relay.ready.wait(timeout=10), "Apple OpenClaw model guest did not answer")
             with OpenClawStatusServer(("127.0.0.1", row["port"]), OpenClawStatusHandler) as status:
@@ -2571,8 +2580,8 @@ class Driver:
         return None
 
     def start(self, rows):
-        require(self.state["identity"]["scope"] != "full" or self.state["identity"]["model"] == OPENCLAW_MODEL,
-                "RC19 AMD OpenClaw requires the selected Gemma 4 E4B model")
+        if self.state["identity"]["scope"] == "full":
+            self.selected_openclaw_model()
         self.prepare(rows)
         if self.state["identity"]["scope"] == "full":
             self.installation_credentials()

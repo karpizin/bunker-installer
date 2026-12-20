@@ -25,6 +25,12 @@ image, a tag or a previous release.
 | Topology | Separate Basic and Full plan with ports, dependencies, health checks, service identities, owned runtime state and teardown. Label fixtures and isolated substitutions; do not put them in the release plan. |
 | Acceptance | Matrix revision, per-profile IDs, exact model, offline network boundary, destinations, storage plan and location for evidence. |
 
+The acceptance model is not a Full-only runtime restriction. Bind every
+local inference consumer, including OpenClaw's isolated model relay, to the
+same selected model from the signed catalog. Keep the relay's exact-model
+and credential checks; do not silently substitute Gemma when Qwen is
+selected. A run on one model does not qualify every shipped model.
+
 For the 1.2 Full line the inventory includes the four frozen LLMs, the
 selected Wiki archives in EN/RU/ZH, physical world tiles z0-z9, large cities
 through z12, worldwide place-name search, the Russian address index, and
