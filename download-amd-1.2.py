@@ -24,17 +24,19 @@ from urllib.request import Request, build_opener
 HERE = Path(__file__).resolve().parent
 I = runpy.run_path(str(HERE / 'install-amd-rc19.py'))
 P = runpy.run_path(str(HERE / 'amd-part-transport.py'))
+U = runpy.run_path(str(HERE / 'amd-ubuntu-base.py'))
 T, require = I['TRUST'], I['require']
 BASE = 'https://download.aigrid.cc/v1.2.0'
 RELEASE = 'amd-1.2-release.json'
 SIGNATURE = 'amd-1.2-release.sig'
 KIT_SHA = 'd507ecfe211f4840ed971331c624d5a30220c610b5192ab45da0dc36b0449f55'
-RELEASE_SHA = '9e0e6ec1796b3ee44606d4c1367ad5ca38d2b4375feb826e75ca6a5d9e25d273'
+RELEASE_SHA = '418d06ef9aa7e11098730db1a0788f8855c48fea1701a57fe67637de53e5d697'
 N8N_CHILD = '216e418c7a06b00b58d111e2f12dcb71b4b1c482f19b4de1ea6bfddadd367f3a'
 HF_REVISION = '3533c8cf8e369892e6b79ff1bf80f7b0286a54ee'
 HF_BASE = 'https://huggingface.co/pyannote/speaker-diarization-community-1/resolve/'
 REGISTRY = 'https://registry-1.docker.io/v2/n8nio/n8n'
-OWNER = frozenset({'n8n-engine', *(r for r in I['PROTOCOLIST_MODEL_FILES'] if r.startswith('protocolist-diarization-'))})
+OWNER = frozenset({'n8n-engine', 'embeddings', *(r for r in I['PROTOCOLIST_MODEL_FILES'] if r.startswith('protocolist-diarization-'))})
+public_parts = U['public_parts']
 PART = re.compile(r'bunker-1\.2\.0-(?:amd|mac)-[0-9a-f]{64}\.part[0-9]{4}')
 LIMITS = {RELEASE: 4 << 20, SIGNATURE: 8192, **I['TRUST_FILES']}
 
@@ -80,7 +82,13 @@ def validate_delivery(value, kit):
         else:
             owner = row['owner']
             require(type(owner) is dict, 'invalid owner acquisition')
-            if role == 'n8n-engine':
+            if role == 'embeddings':
+                require(owner == U['RECIPE'] and owner['fragment']['size_bytes']+sum(r['size_bytes'] for r in owner['layers'])==pin['size_bytes'],
+                        'invalid signed Ubuntu base reconstruction recipe')
+                part=owner['fragment']
+                require(seen.get(part['name'],part)==part,'conflicting Ubuntu fragment')
+                seen[part['name']]=part
+            elif role == 'n8n-engine':
                 require(set(owner) == {'method', 'child', 'metadata', 'blobs'} and owner['method'] == 'docker-hub-oci-ustar'
                         and owner['child'] == N8N_CHILD and type(owner['metadata']) is dict
                         and set(owner['metadata']) == {'index.json', 'oci-layout'}
@@ -225,6 +233,31 @@ def write_n8n(out, recipe, directory):
                 tar.addfile(entry, stream)
 
 
+def acquire_ubuntu(cache, recipe, jobs):
+    require(recipe == U['RECIPE'], 'unexpected Ubuntu base recipe')
+    directory = private_dir(cache/'ubuntu-base-blobs')
+    opener = build_opener(P['SecureRedirect']())
+    token_url = 'https://auth.docker.io/token?' + urlencode({'service':'registry.docker.io','scope':'repository:library/ubuntu:pull'})
+    token = P['read_json'](opener, Request(token_url), limit=65536)['token']
+    require(type(token) is str and 0<len(token)<8192,'invalid registry token')
+    headers={'Authorization':'Bearer '+token,'Accept':'application/vnd.oci.image.manifest.v1+json'}
+    registry='https://registry-1.docker.io/v2/library/ubuntu'
+    manifest_pin={'name':U['CHILD'],'sha256':U['CHILD'],'size_bytes':1392}
+    download_parts(directory,[manifest_pin],1,sources={U['CHILD']:{'url':registry+'/manifests/sha256:'+U['CHILD'],'headers':headers}})
+    manifest=json.loads((directory/U['CHILD']).read_bytes(),object_pairs_hook=T['unique'])
+    layers=list(reversed(recipe['layers']))
+    require(manifest['schemaVersion']==2 and [(r['digest'],r['size']) for r in manifest['layers']]==
+            [('sha256:'+r['upstream_sha256'],r['upstream_size_bytes']) for r in layers],'Ubuntu registry layers differ from signed recipe')
+    config=manifest['config']; digest=config['digest'][7:]; size=config['size']
+    require(I['HASH'].fullmatch(digest) and type(size) is int and 0<size<=1<<20,'invalid Ubuntu config pin')
+    pins=[{'name':digest,'sha256':digest,'size_bytes':size}]
+    pins.extend({'name':r['upstream_sha256'],'sha256':r['upstream_sha256'],'size_bytes':r['upstream_size_bytes']} for r in layers)
+    download_parts(directory,pins,jobs,sources={r['name']:{'url':registry+'/blobs/sha256:'+r['name'],'headers':headers} for r in pins})
+    value=json.loads((directory/digest).read_bytes(),object_pairs_hook=T['unique'])
+    require(value['rootfs']['diff_ids']==['sha256:'+r['diff_sha256'] for r in layers],'Ubuntu base diff IDs differ')
+    return directory
+
+
 def acquire_gated(cache, rows, jobs):
     directory = private_dir(cache / 'hf-blobs')
     parts = [{'name':r['sha256'], 'sha256':r['sha256'], 'size_bytes':r['size_bytes']} for r in rows]
@@ -255,7 +288,7 @@ def run(args):
         selected = I['selection'](kit, args.scope, args.model)
         by_path = {r['path']:r for r in plan['files'].values()}
         rows = [by_path[r['path']] for r in selected]
-        parts = {p['name']:p for r in rows for p in r.get('parts', [])}
+        parts = {p['name']:p for r in rows for p in public_parts(r)}
         print(f'{args.scope}: {len(rows)} signed files, {sum(r["size_bytes"] for r in rows)/1e9:.2f} GB total', flush=True)
         download_parts(cache, list(parts.values()), args.jobs, base=args.base)
         gated = [r for r in rows if r.get('owner',{}).get('method') == 'huggingface-pinned' and not (medium/r['path']).is_file()]
@@ -276,6 +309,10 @@ def run(args):
             elif row['owner']['method'] == 'docker-hub-oci-ustar':
                 blobs = acquire_n8n(cache,row['owner'],args.jobs)
                 seal_file(target,row,lambda out:write_n8n(out,row['owner'],blobs))
+            elif row['owner']['method'] == U['RECIPE']['method']:
+                helper=U['verified_helper'](HERE,P['check_file'])
+                blobs=acquire_ubuntu(cache,row['owner'],args.jobs)
+                seal_file(target,row,lambda out:U['write_embeddings'](out,row,cache,blobs,helper,P['check_file']))
             elif row['owner']['method'] == 'inline-metadata':
                 seal_file(target,row,lambda out:out.write(row['owner']['data'].encode()))
             else:

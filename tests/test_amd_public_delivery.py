@@ -24,6 +24,30 @@ def pin(data):
 
 
 class DeliveryTests(unittest.TestCase):
+    def test_embeddings_must_use_exact_direct_base_recipe(self):
+        asset={'path':'payload/embeddings/file.tar','size_bytes':65709568,'sha256':'a'*64}
+        row={**asset,'owner':json.loads(json.dumps(D['U']['RECIPE']))}
+        plan={'schema':'bunker.amd395-public-delivery/v1','release':'v1.2-amd','target':'linux/amd64','kit_sha256':D['KIT_SHA'],
+              'files':{'embeddings':row}}
+        self.assertEqual(D['validate_delivery'](plan,{'assets':{'embeddings':asset}}),plan)
+        self.assertEqual(D['public_parts'](row),[D['U']['FRAGMENT']])
+        row['owner']['layers'][0]['offset']+=1
+        with self.assertRaisesRegex(ValueError,'Ubuntu base reconstruction'):
+            D['validate_delivery'](plan,{'assets':{'embeddings':asset}})
+        plan['files']['embeddings']={**asset,'parts':[]}
+        with self.assertRaisesRegex(ValueError,'differs'):
+            D['validate_delivery'](plan,{'assets':{'embeddings':asset}})
+
+    def test_embedding_fragment_splice_preserves_signed_offsets(self):
+        splice=D['U']['splice_fragment']; layers=[{'offset':2,'size_bytes':3},{'offset':7,'size_bytes':2}]
+        def layer(out,row):out.write(b'X'*row['size_bytes'])
+        out=io.BytesIO();splice(out,io.BytesIO(b'abcdef'),layers,11,layer)
+        self.assertEqual(out.getvalue(),b'abXXXcdXXef')
+        with self.assertRaisesRegex(ValueError,'truncated'):
+            splice(io.BytesIO(),io.BytesIO(b'abcde'),layers,11,layer)
+        with self.assertRaisesRegex(ValueError,'trailing'):
+            splice(io.BytesIO(),io.BytesIO(b'abcdefg'),layers,11,layer)
+
     def test_signed_apt_epoch_and_tilde_filenames(self):
         match = runpy.run_path(str(ROOT/'prepare-amd-host-1.2.py'))['package_filename']
         self.assertTrue(match('libaudit1','1:4.1.2-1ubuntu0.1','amd64','libaudit1_1%3a4.1.2-1ubuntu0.1_amd64.deb'))

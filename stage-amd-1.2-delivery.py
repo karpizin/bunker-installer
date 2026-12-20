@@ -3,6 +3,7 @@
 
 import argparse
 import fcntl
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -106,10 +107,11 @@ def stage(args):
         all_parts = {}
         for row in plan['files'].values():
             offset = 0
-            for part in row.get('parts', []):
+            for part in D['public_parts'](row):
                 all_parts[part['name']] = part
                 if '-amd-' in part['name']:
-                    transfers.append((row['path'],offset,part))
+                    relative=None if row.get('owner',{}).get('method')==D['U']['RECIPE']['method'] else row['path']
+                    transfers.append((relative,offset,part))
                 offset += part['size_bytes']
         transfers.sort(key=lambda t:(t[2]['size_bytes'],t[2]['name']))
         total = sum(p['size_bytes'] for _,_,p in transfers)
@@ -120,12 +122,25 @@ def stage(args):
                 state = json.loads(subprocess.check_output(command(SERVER,STAT,args.stage,name,size,digest)))
                 if state['complete']:
                     break
-                source = subprocess.Popen(command(AMD,SOURCE,args.amd_media,relative,offset,size,state['offset'],state['sha256']),stdout=subprocess.PIPE)
-                try:
-                    receive = subprocess.run(command(SERVER,RECEIVE,args.stage,name,size,digest,state['offset']),stdin=source.stdout)
-                finally:
-                    source.stdout.close()
-                    source_rc = source.wait()
+                if relative is None:
+                    D['require'](args.ubuntu_fragment is not None,'provide exact public Ubuntu fragment')
+                    D['P']['check_file'](args.ubuntu_fragment,part)
+                    with args.ubuntu_fragment.open('rb') as source:
+                        prefix=hashlib.sha256(); left=state['offset']
+                        while left:
+                            block=source.read(min(left,1<<20))
+                            D['require'](bool(block),'truncated fragment prefix')
+                            prefix.update(block);left-=len(block)
+                        D['require'](prefix.hexdigest()==state['sha256'],'fragment partial differs')
+                        receive=subprocess.run(command(SERVER,RECEIVE,args.stage,name,size,digest,state['offset']),stdin=source)
+                    source_rc=0
+                else:
+                    source = subprocess.Popen(command(AMD,SOURCE,args.amd_media,relative,offset,size,state['offset'],state['sha256']),stdout=subprocess.PIPE)
+                    try:
+                        receive = subprocess.run(command(SERVER,RECEIVE,args.stage,name,size,digest,state['offset']),stdin=source.stdout)
+                    finally:
+                        source.stdout.close()
+                        source_rc = source.wait()
                 if source_rc == receive.returncode == 0:
                     break
                 # A non-network error changes neither the sealed parts nor the source.
@@ -150,4 +165,5 @@ if __name__ == '__main__':
     parser.add_argument('--amd-media',required=True)
     parser.add_argument('--stage',required=True)
     parser.add_argument('--public',required=True)
+    parser.add_argument('--ubuntu-fragment',type=Path)
     stage(parser.parse_args())
