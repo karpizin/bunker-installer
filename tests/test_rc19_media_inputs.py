@@ -245,6 +245,61 @@ def test_one_command_builds_unsigned_media_and_keeps_each_receipt(pipeline_intak
         pass
 
 
+@pytest.mark.parametrize("damage", (None, "handoff", "payload"))
+def test_resume_enospc_by_hardlink_without_repair(pipeline_intake, monkeypatch, damage):
+    args, repaired, pins = pipeline_intake
+    source, _, _, _, prior, timeouts = args
+    retained_stage = STAGE["stage"]
+
+    def repair(_intake, _parent, repair_parent, _evidence, _lock):
+        fixed = repaired.rename(repair_parent / "fixed")
+        binding = fixed / "module-n8n-binding.tsv"
+        pin, = P["V"]["parse_bindings"](binding.read_text().splitlines())
+        archive = fixed / "n8n.tar"
+        binding.write_text(row_line(pin | {"source": archive.relative_to(source).as_posix()}), encoding="ascii")
+        receipt = fixed / "repair-receipt.json"
+        json_file(receipt, json.loads(receipt.read_bytes()) | {"archive": str(archive)})
+        return fixed
+
+    def no_space(*_args, **_kwargs):
+        raise OSError(errno.ENOSPC, "No space left on device")
+
+    with monkeypatch.context() as broken:
+        broken.setitem(STAGE, "stage", no_space)
+        with pytest.raises(OSError, match="No space left on device"):
+            PIPE["build"](*args, repair=repair, check_host=lambda: None)
+    assert STAGE["stage"] is retained_stage
+    handoff = prior / "prepared/handoff.json"
+    digest = sha(handoff.read_bytes())
+    refusal = (prior / "first-refusal.json").read_bytes()
+    work = source / "no-copy"
+    work.mkdir(mode=0o700)
+    if damage == "handoff":
+        digest = "f" * 64
+    if damage == "payload":
+        pin = pins["wiki-zh"]
+        (source / pin["source"]).write_bytes(b"x" * pin["size_bytes"])
+
+    def resume():
+        return PIPE["build"](*args[:4], work, timeouts, repair=lambda *_: pytest.fail("ran repair again"),
+                             check_host=lambda: None, hardlink=True, resume_work=prior, handoff_sha256=digest)
+
+    if damage:
+        with pytest.raises(ValueError, match="reviewed SHA-256" if damage == "handoff" else "payload SHA-256"):
+            resume()
+        assert not (work / "build-receipt.json").exists()
+    else:
+        result = resume()
+        assert result["verified_inputs"] == 70 and result["staging_mode"] == "hardlink"
+        assert result["handoff_sha256"] == digest
+        assets = json.loads((work / "staging-receipt.json").read_bytes())["assets"]
+        bindings = P["V"]["parse_bindings"]((prior / "prepared/input-bindings.tsv").read_text().splitlines())
+        for pin in bindings:
+            assert (work / "media" / assets[pin["role"]]).samefile(source / pin["source"])
+        assert not (work / "media" / I["SIGNATURE"]).exists()
+    assert (prior / "first-refusal.json").read_bytes() == refusal
+
+
 def test_busy_amd_does_not_touch_work_or_run_preflight(pipeline_intake):
     args, _, _ = pipeline_intake
     with (args[1] / PIPE["LOCK"]).open("rb") as running:
@@ -316,6 +371,115 @@ def test_assemble_both_profiles_into_unsigned_manifest(staged_intake):
         assert layout["activation"]["profiles"][scope] == {"gateway_port": port["gateway"],
                                                            "console_port": port["console"], "timeout_seconds": timeouts[scope]}
     assert not (media / I["SIGNATURE"]).exists() and not (media / I["MANIFEST"]).exists()
+
+
+@pytest.mark.parametrize("damage", (None, "enospc", "stale", "vfs", "shared_store", "running", "busy", "payload"))
+def test_qualified_successor_only_stages_after_verified_openclaw(intake, fixture_manifest_driver, monkeypatch, damage):
+    S = runpy.run_path(str(ROOT / "build-rc19-amd64-qualified-successor.py"))
+    args, original, bridge = intake
+    home, _, _, prepared = args
+    P["prepare"](*args)
+    prepared = prepared.rename(home / "verified-handoff")
+    component, registry, work, lock_root = (home / role for role in ("component", "registry", "successor", "lock-root"))
+    for path in (component, registry, work, lock_root):
+        path.mkdir(mode=0o700)
+    (lock_root / PIPE["LOCK"]).touch()
+    handoff = sha((prepared / "handoff.json").read_bytes())
+    plan = sha((prepared / "amd395-rc19-services.json").read_bytes())
+    driver = sha((ROOT / "amd395-rc19-activation-driver.py").read_bytes())
+    for name in ("LAYOUT", "PREP", "STAGE"):
+        monkeypatch.setitem(PIPE["build"].__globals__, name, {"LAYOUT": LAYOUT, "PREP": P, "STAGE": STAGE}[name])
+    monkeypatch.setitem(PIPE, "LAYOUT", LAYOUT)
+    monkeypatch.setitem(PIPE, "preflight", lambda: None)
+    monkeypatch.setitem(D, "free_port", lambda port: None)
+    g = S["build"].__globals__
+    for name, value in (("PIPE", PIPE), ("P", P), ("D", D), ("I", I), ("HANDOFF", handoff), ("PLAN", plan), ("DRIVER", driver)):
+        monkeypatch.setitem(g, name, value)
+    report = {"result": "pass", "component_only": True, "installed": False, "gateway_launched": False,
+              "startup_http": 200, "network_none": True, "readonly_root": True, "published_ports": 0,
+              "dedicated_overlay": True, "experimental_overlay": False, "storage_driver": "overlay",
+              "owned_stop_verified": True, "base_manifest_sha256": S["BASE_MANIFEST"], "handoff_sha256": handoff,
+              "plan_sha256": plan, "driver_sha256": driver, "openclaw_carrier_sha256": D["OPENCLAW_CARRIER_SHA"],
+              "openclaw_config": D["OPENCLAW_IMAGE"], "transport_sha256": D["OPENCLAW_TRANSPORT_SHA"],
+              "observed": {"uid": 1000, "gid": 1000, "model": D["OPENCLAW_MODEL"], "interfaces": ["lo"],
+                           "cache_owned": True, "state_owned": True, "disable_flags": True,
+                           "anonymous": 403, "wrong_credential": 403, "wrong_model": 403, "foreign_route": 404}}
+    if damage == "enospc":
+        report.update(result="refused", phase="rootless_image", first_failure="no space left on device")
+    if damage == "stale":
+        report["handoff_sha256"] = "0" * 64
+    if damage == "vfs":
+        report["storage_driver"] = "vfs"
+    json_file(component / "component-receipt.json", report)
+    json_file(component / D["JOURNAL"], {"identity": {"run_id": component.name, "scope": "full",
+              "model": D["OPENCLAW_MODEL"], "prepared": str(component / "prepared")}, "entries": [
+              {"id": D["OPENCLAW"], "stopped": True, "store": "oci" if damage == "shared_store" else D["OPENCLAW_STORE"]},
+              {"id": D["OPENCLAW_RELAY"], "stopped": damage != "running"}]})
+    registry_pin = original[D["REGISTRY_ROLE"]]
+    registry_path = registry / "registry-readback.json"
+    json_file(registry_path, {"result": "pass", "installed": False, "component_only": True, "gateway_launched": False,
+                              "full_only": True, "original_asset_hardlink_verified": True, "manifest_sha256": S["BASE_MANIFEST"],
+                              "handoff_sha256": handoff, "driver_sha256": S["REGISTRY_DRIVER"], "registry_sha256": registry_pin["sha256"],
+                              "registry_size": registry_pin["size_bytes"], "routes": list(D["STOCK_GATEWAY_ROUTES"]),
+                              "dedicated_bindings": ["coder", "memory", "openclaw"],
+                              "negative_cases": {"altered_definition": "refused", "duplicate_port": "refused"}})
+    monkeypatch.setitem(g, "REGISTRY", sha(registry_path.read_bytes()))
+
+    def run():
+        return S["build"](home, lock_root, prepared, component, registry, work,
+                          sha((component / "component-receipt.json").read_bytes()))
+
+    if damage == "busy":
+        with PIPE["shared_lock"](lock_root), pytest.raises(PIPE["Busy"]):
+            run()
+        assert not any(work.iterdir())
+    elif damage:
+        if damage == "payload":
+            path = home / original["wiki-zh"]["source"]
+            path.write_bytes(b"X" + path.read_bytes()[1:])
+        with pytest.raises(ValueError):
+            run()
+        assert (work / "first-refusal.json").is_file()
+        assert not (work / "review" / I["MANIFEST"]).exists()
+        if damage != "payload":
+            assert not (work / "media").exists()
+    else:
+        result = run()
+        assert result["result"] == "unsigned_ready_for_review" and result["verified_inputs"] == 70
+        assert result["staging_mode"] == "hardlink" and not result["signed"] and not result["installed"]
+        manifest = json.loads((work / "review" / I["MANIFEST"]).read_bytes())
+        assert len(I["selection"](manifest, "basic", D["OPENCLAW_MODEL"])) == 21
+        assert len(I["selection"](manifest, "full", D["OPENCLAW_MODEL"])) == 72
+        for role, pin in (original | {BRIDGE: bridge}).items():
+            assert (work / "media" / manifest["assets"][role]["path"]).samefile(home / pin["source"])
+        assert not (work / "media" / I["SIGNATURE"]).exists()
+        prior = home / "prior-readback"
+        prior.mkdir(mode=0o700)
+        (prior / "review").mkdir(mode=0o700)
+        old_plan = json.loads((prepared / "amd395-rc19-services.json").read_bytes())
+        old_row, = (r for r in old_plan["profiles"]["full"] if r["id"] == D["MEDIA_LIBRARY"])
+        old_row["image"] = "sha256:" + "a" * 64
+        old_plan_path = prior / "media" / I["PLAN_PATH"]
+        old_plan_path.parent.mkdir(mode=0o700, parents=True)
+        json_file(old_plan_path, old_plan)
+        old_manifest = json.loads(json.dumps(manifest))
+        old_manifest["assets"][I["PLAN_ROLE"]].update(sha256=sha(old_plan_path.read_bytes()),
+                                                     size_bytes=old_plan_path.stat().st_size)
+        old_manifest["assets"][D["MEDIA_LIBRARY"]]["sha256"] = "e" * 64
+        old_manifest["assets"][I["DRIVER_ROLE"]]["sha256"] = "f" * 64
+        old_path = prior / "review" / I["MANIFEST"]
+        json_file(old_path, old_manifest)
+        V = runpy.run_path(str(ROOT / "verify-rc19-amd64-qualified-successor.py"))
+        for key, value in (("PIPE", PIPE), ("P", P), ("I", I), ("D", D), ("S", S)):
+            monkeypatch.setitem(V["verify"].__globals__, key, value)
+        for key, value in (("BASE_MANIFEST", sha(old_path.read_bytes())), ("HANDOFF", handoff),
+                           ("PLAN", plan), ("DRIVER", driver), ("REGISTRY", sha(registry_path.read_bytes()))):
+            monkeypatch.setitem(S, key, value)
+        proof = V["verify"](home, lock_root, prior, prepared, work, result["manifest_sha256"],
+                            sha((component / "component-receipt.json").read_bytes()))
+        assert proof["result"] == "verified_unsigned_successor"
+        assert proof["verified_hardlinks"] == 70 and proof["verified_assets"] == 72
+
 
 
 def test_refuse_payload_replaced_after_staging(staged_intake):

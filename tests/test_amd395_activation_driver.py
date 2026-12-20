@@ -1,4 +1,5 @@
 import copy
+import errno
 import hashlib
 import http.client
 import io
@@ -6,13 +7,16 @@ import json
 import os
 from pathlib import Path
 import runpy
+import socket
+import sqlite3
 import subprocess
 import tarfile
 import tempfile
 from threading import Thread
 import time
+from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -20,6 +24,247 @@ D = runpy.run_path(str(ROOT / "amd395-rc19-activation-driver.py"))
 G = D["validate_plan"].__globals__
 IMAGE = "sha256:" + "a" * 64
 GEMMA = "gemma-4-e4b-it-q6-k"
+
+
+class StoppedPortTests(unittest.TestCase):
+    def test_waits_until_all_stopped_ports_can_be_bound(self):
+        busy = OSError(errno.EADDRINUSE, "temporarily busy")
+        wait = D["wait_for_stopped_ports"]
+        clock = SimpleNamespace(monotonic=lambda: 10, sleep=Mock())
+        probe = Mock(side_effect=[None, busy, None, None])
+        with patch.dict(G, {"time": clock, "free_port": probe}):
+            wait([18080, 18082], 11)
+        self.assertEqual([call.args for call in probe.call_args_list], [(18080,), (18082,), (18080,), (18082,)])
+        clock.sleep.assert_called_once_with(0.25)
+
+    def test_refuses_a_port_that_remains_occupied(self):
+        with socket.socket() as listener:
+            listener.bind(("127.0.0.1", 0))
+            listener.listen(1)
+            port = listener.getsockname()[1]
+            with self.assertRaisesRegex(ValueError, f"owned ports did not clear after stop: {port}"):
+                D["wait_for_stopped_ports"]([port], time.monotonic())
+
+    def test_does_not_retry_other_socket_errors(self):
+        error = OSError(errno.EACCES, "denied")
+        with patch.dict(G, {"free_port": Mock(side_effect=error)}):
+            with self.assertRaises(OSError) as caught:
+                D["wait_for_stopped_ports"]([18080], time.monotonic() + 1)
+            self.assertIs(caught.exception, error)
+            G["free_port"].assert_called_once_with(18080)
+
+
+class BasicResumeTests(unittest.TestCase):
+    def test_driver_binds_only_the_claimed_clean_basic_state(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp).resolve()
+            old, new = root / "amd-rc19-first", root / "amd-rc19-second"
+            for path in (old, new, old / "state", old / "state/gateway", old / "state/qdrant",
+                         old / "state/qdrant/storage"):
+                path.mkdir(mode=0o700)
+            identity = {"scope": "basic", "run_id": new.name, "model": GEMMA}
+            predecessor = identity | {"run_id": old.name}
+            (old / "activation.json").write_text(json.dumps({
+                "identity": predecessor, "phase": "stopped", "first_failure": None,
+            }))
+            claim = old / "resume-child.json"
+            claim.write_text(json.dumps({"identity": identity}))
+            journal = {"resumed_from": old.name, "state_run_id": old.name}
+            entries = [{"id": role, "stopped": True} for role in sorted(D["BASIC"])]
+            self.write_driver_state(old, predecessor, entries)
+            for name in ("auth-db", "channels-db"):
+                with self.assertRaisesRegex(ValueError, f"original Gateway {name}"):
+                    D["basic_resume_state"](new, identity, journal)
+                db = old / "state/gateway" / name
+                db.write_bytes(b"fixture database")
+                db.chmod(0o600)
+            state = D["basic_resume_state"](new, identity, journal)
+            self.assertEqual(state, old / "state")
+            driver = D["Driver"](new, root, {"activation": {"profiles": {"basic": {"timeout_seconds": 30}}}},
+                                 identity, (1, 2), resume_state=state)
+            self.assertEqual(driver.expand("@state:channels-db", {"id": "gateway"}, {}),
+                             str(state / "gateway" / "channels-db"))
+            entries[0]["stopped"] = False
+            self.write_driver_state(old, predecessor, entries)
+            with self.assertRaisesRegex(ValueError, "unverified stopped services"):
+                D["basic_resume_state"](new, identity, journal)
+            entries[0]["stopped"] = True
+            self.write_driver_state(old, predecessor, entries)
+            claim.write_text(json.dumps({"identity": identity | {"run_id": "amd-rc19-other"}}))
+            with self.assertRaisesRegex(ValueError, "not reserved"):
+                D["basic_resume_state"](new, identity, journal)
+
+    @staticmethod
+    def write_driver_state(root, identity, entries):
+        (root / D["JOURNAL"]).write_text(json.dumps({"identity": identity, "entries": entries}))
+
+    def test_resumed_wiki_is_verified_without_restoring_over_it(self):
+        identity = {"scope": "basic", "model": GEMMA}
+        root = Path("/fixture")
+        driver = D["Driver"](root, root, {"activation": {"profiles": {"basic": {"timeout_seconds": 30}}}},
+                             identity, (1, 2), resume_state=root / "origin")
+        driver.qdrant_query = Mock(side_effect=[
+            {"collections": [{"name": D["WIKI_EN_COLLECTION"]}]},
+            None,
+            {"status": "green", "optimizer_status": "ok",
+             "config": {"params": {"vectors": {"size": 384, "datatype": "float16", "distance": "Cosine"}}}},
+            {"count": D["WIKI_EN_POINTS"]},
+            {"count": D["WIKI_EN_POINTS"]},
+            None,
+        ])
+        proof = driver.restore_english_wiki({"id": "qdrant"}, lambda: True, restore=False)
+        self.assertEqual(proof["exact_points"], D["WIKI_EN_POINTS"])
+        self.assertFalse(any(call.args[1] == "PUT" for call in driver.qdrant_query.call_args_list))
+        driver.qdrant_query = Mock(side_effect=[{"collections": []}, None])
+        with self.assertRaisesRegex(ValueError, "original English Wiki collection"):
+            driver.restore_english_wiki({"id": "qdrant"}, lambda: True, restore=False)
+
+
+class FullResumeTests(unittest.TestCase):
+    @staticmethod
+    def make_oci_stores(root):
+        temporary = root / "xdg-run/libpod/tmp"
+        temporary.mkdir(mode=0o700, parents=True)
+        for store in {"oci", D["OPENCLAW_STORE"], *D["SYSTEMD_OCI_STORES"]}:
+            graph = root / store
+            run = root / (store + "-run")
+            graph.mkdir(mode=0o700)
+            run.mkdir(mode=0o700)
+            with sqlite3.connect(graph / "db.sql") as db:
+                db.execute("CREATE TABLE DBConfig (StaticDir, TmpDir, GraphRoot, RunRoot, GraphDriver, VolumeDir)")
+                db.execute("INSERT INTO DBConfig VALUES (?, ?, ?, ?, ?, ?)",
+                           (str(graph / "libpod"), str(temporary), str(graph), str(run),
+                            "overlay" if store in {"oci", D["OPENCLAW_STORE"]} else "vfs", str(graph / "volumes")))
+
+    def test_requires_all_stopped_services_and_original_storage(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp).resolve()
+            old, new = root / "amd-rc19-full-first", root / "amd-rc19-full-next"
+            for path in (old, new, old / "state"):
+                path.mkdir(mode=0o700)
+            state = old / "state"
+            extra = {D["CODER"] + "-worker", D["ARCHIVARIUS_STORE"], D["DATACLERK_STORE"],
+                     D["MEDIA_RELAY"], D["OPENCLAW_RELAY"], D["PROTOCOLIST_FENCE"]}
+            for name in D["FULL"] | {D["ARCHIVARIUS_STORE"], D["DATACLERK_STORE"]}:
+                (state / name).mkdir(mode=0o700)
+            for name in ("gateway/modules", "qdrant/storage", "module-coder/workspace", "module-geo/content", "valhalla/graph"):
+                (state / name).mkdir(mode=0o700)
+            for name in ("gateway/auth-db", "gateway/channels-db", "full-installation.json"):
+                path = state / name
+                path.write_bytes(b"fixture")
+                path.chmod(0o600)
+            identity = {"scope": "full", "run_id": new.name, "model": GEMMA}
+            predecessor = identity | {"run_id": old.name}
+            journal = {"resumed_from": old.name, "state_run_id": old.name}
+            (old / "activation.json").write_text(json.dumps({"identity": predecessor, "phase": "stopped", "first_failure": None}))
+            (old / "resume-child.json").write_text(json.dumps({"identity": identity}))
+            entries = [{"id": name, "stopped": True} for name in sorted(D["FULL"] | extra)]
+            BasicResumeTests.write_driver_state(old, predecessor, entries)
+            (old / "full-storage.json").write_text(json.dumps(D["full_storage_identity"](state)))
+            self.make_oci_stores(old)
+            (old / "full-oci.json").write_text(json.dumps(D["full_oci_identity"](old)))
+            self.assertEqual(len(entries), 34)
+            self.assertEqual(D["resume_state_root"](new, identity, journal), state)
+            entries[0]["stopped"] = False
+            BasicResumeTests.write_driver_state(old, predecessor, entries)
+            with self.assertRaisesRegex(ValueError, "unverified stopped services"):
+                D["resume_state_root"](new, identity, journal)
+            entries[0]["stopped"] = True
+            BasicResumeTests.write_driver_state(old, predecessor, entries)
+            (state / "gateway/channels-db").rename(state / "gateway/retained-channels-db")
+            path = state / "gateway/channels-db"
+            path.write_bytes(b"different fixture")
+            path.chmod(0o600)
+            with self.assertRaisesRegex(ValueError, "storage differs from its clean stop"):
+                D["resume_state_root"](new, identity, journal)
+
+    def test_refuses_a_podman_database_with_a_changed_tmpdir(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp).resolve()
+            self.make_oci_stores(root)
+            proof = D["full_oci_identity"](root)
+            self.assertEqual(len(proof["stores"]), 4)
+            with sqlite3.connect(root / "oci/db.sql") as db:
+                db.execute("UPDATE DBConfig SET TmpDir = ?", (str(root / "foreign"),))
+            with self.assertRaisesRegex(ValueError, "database paths differ"):
+                D["full_oci_identity"](root)
+
+    def test_refuses_old_vfs_main_store_for_overlay_full_resume(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp).resolve()
+            self.make_oci_stores(root)
+            self.assertEqual(len(D["full_oci_identity"](root)["stores"]), 4)
+            with sqlite3.connect(root / "oci/db.sql") as db:
+                db.execute("UPDATE DBConfig SET GraphDriver = 'vfs'")
+            with self.assertRaisesRegex(ValueError, "database paths differ"):
+                D["full_oci_identity"](root)
+
+    def test_only_full_main_store_changes_backend(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp).resolve()
+            _, manifest = fixture()
+            identity = {"scope": "full", "run_id": "amd-rc19-test", "model": GEMMA}
+            full = D["Driver"](root, root, manifest, identity, (1, 2))
+            basic = D["Driver"](root, root, manifest, identity | {"scope": "basic"}, (1, 2))
+            self.assertIn("--storage-driver=overlay", full.engine_prefix("oci"))
+            self.assertIn("--storage-driver=vfs", basic.engine_prefix("oci"))
+            for store in D["SYSTEMD_OCI_STORES"]:
+                self.assertIn("--storage-driver=vfs", full.engine_prefix(store))
+            self.assertIn("--storage-driver=overlay", full.engine_prefix(D["OPENCLAW_STORE"]))
+
+    def test_persistent_credentials_and_finished_wiki_checkpoint(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp).resolve()
+            old, new = root / "amd-rc19-full-first", root / "amd-rc19-full-next"
+            old.mkdir(mode=0o700)
+            new.mkdir(mode=0o700)
+            state = old / "state"
+            state.mkdir(mode=0o700)
+            _, manifest = fixture()
+            identity = {"scope": "full", "run_id": old.name, "model": GEMMA, "manifest_sha256": "a" * 64}
+            first = D["Driver"](old, root, manifest, identity, (1, 2))
+            first.installation_credentials()
+            resumed = D["Driver"](new, root, manifest, identity | {"run_id": new.name}, (1, 2), resume_state=state)
+            resumed.installation_credentials()
+            for name in ("installed_owner", "module_secret", "qdrant_key", "memory_db_password", "n8n_key", "openclaw_gateway_token"):
+                self.assertEqual(getattr(first, name), getattr(resumed, name))
+            self.assertEqual(resumed.storage_root, old)
+            self.assertEqual(resumed.chat_socket.parent, new / "tmp")
+            self.assertIn(str(old / "oci"), resumed.engine_prefix("oci"))
+            self.assertIn(str(old / "xdg-run/libpod/tmp"), resumed.engine_prefix("oci"))
+            (new / "xdg-run").mkdir(mode=0o700)
+            resumed.prepare_resume_podman_runtime()
+            self.assertEqual((new / "xdg-run/libpod/tmp").stat().st_mode & 0o777, 0o700)
+            with self.assertRaises(FileExistsError):
+                resumed.prepare_resume_podman_runtime()
+            folder = state / "ru"
+            folder.mkdir(mode=0o700)
+            source = SimpleNamespace(language="ru", slug="ru-fixture", digest="b" * 64)
+            generation = D["WIKI_E5_GENERATION"]
+            checkpoint = {"archive_slug": source.slug, "zim_sha256": source.digest,
+                          "collection": "wikipedia_gen_" + generation, "index_generation": generation,
+                          "initial_start_id": 0, "vector_datatype": "float16", "complete": True,
+                          "indexed": 42, "next_entry_id": 100, "total_entries": 100}
+            path = folder / "checkpoint.json"
+            path.write_text(json.dumps(checkpoint))
+            before = path.read_bytes()
+            stock = {"WikiEmbedding": lambda *args: SimpleNamespace(provenance=lambda: {"index_generation": generation})}
+            resumed.qdrant_query = Mock(return_value={"count": 42})
+            result = resumed.retained_wiki_checkpoint({}, source, folder, stock)
+            self.assertEqual(result["points"], 42)
+            self.assertEqual(path.read_bytes(), before)
+            self.assertEqual(resumed.qdrant_query.call_args.args[1], "POST")
+            self.assertTrue(resumed.qdrant_query.call_args.args[2].endswith("/points/count"))
+            resumed.qdrant_query.return_value = {"count": 43}
+            with self.assertRaisesRegex(ValueError, "completed Wiki checkpoint"):
+                resumed.retained_wiki_checkpoint({}, source, folder, stock)
+            checkpoint["complete"] = False
+            checkpoint["next_entry_id"] = 80
+            path.write_text(json.dumps(checkpoint))
+            self.assertIsNone(resumed.retained_wiki_checkpoint({}, source, folder, stock))
+            resumed.state["identity"]["model"] = "foreign"
+            with self.assertRaisesRegex(ValueError, "credentials or selection changed"):
+                resumed.installation_credentials()
 
 
 def fixture():
@@ -63,9 +308,9 @@ def fixture():
             if name == "vulkan":
                 row["argv"] = ["--model", "@model:0"]
                 if scope == "full":
-                    row["argv"] += ["--alias", "@selected-model", "--ctx-size", "20992", "--parallel", "1"]
+                    row["argv"] += ["--alias", "@selected-model", "--ctx-size", "20992", "--host", "@vulkan-host", "--parallel", "1"]
             if name == D["CODER"]:
-                row.update(after=["vulkan"], probe="/health/ready", expand_bytes=1024, workspace_user="rc19-coder",
+                row.update(after=["vulkan"], probe="/health/ready", expand_bytes=1024, workspace_user="@installed-owner",
                            coder_job_manifest=D["CODER_JOB_MANIFEST"], coder_job_config=IMAGE)
             elif name not in D["NATIVE"]:
                 row.update(image=IMAGE, mounts=[], entrypoint=None, uid=1000, gid=1000)
@@ -73,7 +318,10 @@ def fixture():
                 row.update(after=[D["CODER"], D["WIKI_E5_ROLE"], D["MEMORY"], D["MEMORY_WORKER"], D["OPENCLAW"],
                                   "vulkan", *(service for service, _, _ in D["STOCK_GATEWAY_ROUTES"].values())],
                            env=D["WIKI_E5_ENV"] | {"BUNKER_CODER_URL": "@url:module-coder",
-                                                  "LLM_URL": "@url:vulkan",
+                                                  "LLM_URL": "http://127.0.0.1:1",
+                                                  "BUNKER_LOCAL_LLM_SOCKET": "@vulkan-socket",
+                                                  "BUNKER_BOOTSTRAP_USER_ID": "@installed-owner",
+                                                  "BUNKER_INSTALLED_CODER_TOOL_ENABLED": "true",
                                                   "DEFAULT_AGENT_MODEL": "@selected-model",
                                                   "BUNKER_MODULE_RUNTIME_ENABLED": "true",
                                                   "BUNKER_MODULES_DIR": "@state:modules"})
@@ -167,10 +415,10 @@ class TestServicePlan(unittest.TestCase):
             identity = {"scope": "full", "model": GEMMA, "run_id": "amd-rc19-openclaw", "manifest_sha256": "1" * 64}
             driver = D["Driver"](root, root, manifest, identity, "owned-test")
             owned = root / "state" / D["OPENCLAW"]
-            owned.mkdir(parents=True)
+            owned.mkdir(mode=0o700, parents=True)
             (root / "logs").mkdir()
             row = D["openclaw_service"](18789)
-            entry = {"id": D["OPENCLAW"], "kind": "oci", "container": "owned-openclaw"}
+            entry = {"id": D["OPENCLAW"], "kind": "oci", "container": "owned-openclaw", "store": D["OPENCLAW_STORE"]}
             driver.state["entries"].append(entry)
 
             def model_environment(model, grant, context):
@@ -185,9 +433,21 @@ class TestServicePlan(unittest.TestCase):
                 self.assertTrue(driver.start_openclaw(row, entry, row["argv"], row["env"], None)())
                 call = engine.call_args
             self.assertIn("--network=none", call.args)
+            self.assertEqual(call.kwargs["store"], D["OPENCLAW_STORE"])
+            self.assertIn("--storage-driver=overlay", driver.engine_prefix(D["OPENCLAW_STORE"]))
+            self.assertIn("--storage-driver=overlay", driver.engine_prefix("oci"))
+            self.assertIn("--storage-driver=vfs", driver.engine_prefix("wiki-oci"))
+            driver.prepare_openclaw_store()
+            with patch.object(driver, "systemd_podman_env", return_value=driver.env):
+                self.assertEqual(driver.engine_env(D["OPENCLAW_STORE"])["TMPDIR"], str(root / D["OPENCLAW_SCRATCH"]))
+                self.assertEqual(driver.engine_env("oci")["TMPDIR"], str(root / "tmp"))
             self.assertNotIn("--publish", call.args)
             self.assertIn("--read-only", call.args)
             self.assertIn(f"type=bind,source={owned}/openclaw-state,target=/home/node/.openclaw,rw", call.args)
+            cache = owned / "openclaw-cache"
+            self.assertIn(f"type=bind,source={cache},target={D['OPENCLAW_CACHE']},rw", call.args)
+            self.assertEqual(cache.stat().st_mode & 0o777, 0o700)
+            self.assertFalse(any("uid=1000,gid=1000,mode=" in arg for arg in call.args))
             self.assertIn("BUNKER_LLM_URL=http://127.0.0.1:18004", call.args)
             self.assertIn(f"BUNKER_OPENCLAW_MODEL={GEMMA}", call.args)
             token = driver.read_openclaw_grant()
@@ -197,6 +457,8 @@ class TestServicePlan(unittest.TestCase):
             self.assertNotIn("BUNKER_CORE_LLM_TOKEN", spawn.call_args.args[3])
             self.assertEqual(spawn.call_args.args[0]["id"], D["OPENCLAW_RELAY"])
             self.assertIn("openclaw-supervise", spawn.call_args.args[1])
+            with self.assertRaisesRegex(ValueError, "new private OpenClaw cache"):
+                driver.container(row, entry, row["argv"], row["env"], None)
             driver.state["identity"]["model"] = "qwen"
             with self.assertRaisesRegex(ValueError, "requires the selected Gemma"):
                 driver.start_openclaw(row, entry, row["argv"], row["env"], None)
@@ -353,13 +615,14 @@ class TestServicePlan(unittest.TestCase):
     def test_memory_network_keeps_secrets_and_the_internal_runtime_off_full_loopback(self):
         _, manifest = fixture()
         with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
+            root = Path(tmp).resolve()
             driver = D["Driver"](root, root, manifest, {"scope": "full"}, "owned-test")
             driver.module_secret = "fake-full-key"
             token = driver.state["token"]
             network = f"rc19-{token}-memory"
             details = [{"name": network, "driver": "bridge", "internal": True,
                         "dns_enabled": True, "labels": {D["OWNER"]: token}}]
+            self.assertNotIn("DBUS_SESSION_BUS_ADDRESS", driver.engine_env("oci"))
             with patch.object(driver, "engine") as podman:
                 podman.return_value.stdout = json.dumps(details)
                 driver.prepare_memory_network()
@@ -367,6 +630,15 @@ class TestServicePlan(unittest.TestCase):
                                  ("network", "create", "--driver=bridge", "--internal", "--label",
                                   f'{D["OWNER"]}={token}', network))
             self.assertIn(str(root / "memory-networks"), driver.engine_prefix("oci"))
+            self.assertIn("--cgroup-manager=cgroupfs", driver.engine_prefix("oci"))
+            with patch.object(driver, "systemd_podman_env", return_value={
+                **driver.env, "DBUS_SESSION_BUS_ADDRESS": "unix:path=/run/user/1000/bus",
+            }):
+                environment = driver.engine_env("oci")
+                self.assertEqual(environment["DBUS_SESSION_BUS_ADDRESS"], "unix:path=/run/user/1000/bus")
+                self.assertEqual(environment["CONTAINERS_CONF_OVERRIDE"], str(root / "memory-containers.conf"))
+                self.assertEqual(environment["XDG_RUNTIME_DIR"], str(root / "xdg-run"))
+            self.assertNotIn("DBUS_SESSION_BUS_ADDRESS", driver.env)
             roles = (D["MEMORY_DB"], D["MEMORY_RUNTIME"], D["MEMORY_WORKER"], D["MEMORY"])
             with patch.object(driver, "engine") as podman:
                 for role in roles:
@@ -374,9 +646,18 @@ class TestServicePlan(unittest.TestCase):
                     row = D["memory_service"](role, 18290)
                     driver.container(row, {"container": role}, row["argv"], row["env"], None)
             db, api, worker, provider = podman.call_args_list
+            db_socket = root / "state" / D["MEMORY_DB"] / "socket"
+            self.assertIn(f"type=bind,source={db_socket},target=/var/run/postgresql,rw", db.args)
+            self.assertEqual(db_socket.stat().st_mode & 0o777, 0o700)
+            self.assertIn("--user=999:999", db.args)
+            self.assertIn("--userns=keep-id:uid=999,gid=999", db.args)
+            self.assertIn("--read-only", db.args)
+            self.assertNotIn("/var/run/postgresql:rw,noexec,nosuid,nodev,size=8m,uid=999,gid=999,mode=0775", db.args)
             for call in (db, api, worker, provider):
                 self.assertIn("--network=" + network, call.args)
                 self.assertNotIn(driver.memory_db_password, " ".join(call.args))
+                self.assertNotIn("DBUS_SESSION_BUS_ADDRESS", " ".join(call.args))
+                self.assertNotIn("DBUS_SESSION_BUS_ADDRESS", call.kwargs["process_env"])
             for call in (db, api, worker):
                 self.assertNotIn("--publish", call.args)
                 self.assertNotIn("BUNKER_MEMORY_TOKEN", call.kwargs["process_env"])
@@ -388,6 +669,108 @@ class TestServicePlan(unittest.TestCase):
             self.assertIn(f":{driver.memory_db_password}@mem0plus-runtime-db:5432/memory_runtime",
                           api.kwargs["process_env"]["MEMORY_RUNTIME_POSTGRES_DSN"])
             self.assertNotIn("MEMORY_RUNTIME_POSTGRES_DSN", provider.kwargs["process_env"])
+
+    def test_memory_postgres_refuses_an_existing_socket_mount(self):
+        _, manifest = fixture()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            role = D["MEMORY_DB"]
+            state = root / "state" / role
+            state.mkdir(parents=True)
+            (state / "socket").symlink_to(root)
+            driver = D["Driver"](root, root, manifest, {"scope": "full"}, "owned-test")
+            driver.memory_network = "owned-network"
+            row = D["memory_service"](role)
+            with patch.object(driver, "engine") as podman:
+                with self.assertRaisesRegex(ValueError, "new private PostgreSQL socket"):
+                    driver.container(row, {"container": role}, row["argv"], row["env"], None)
+            podman.assert_not_called()
+
+    def test_full_memory_socket_requires_private_mount_and_preserves_owned_state_on_stop(self):
+        check = D["full_memory_socket"]
+        with tempfile.TemporaryDirectory(dir="/tmp") as tmp, socket.socket(socket.AF_UNIX) as listener:
+            root = Path(tmp).resolve()
+            source = root / "host.sock"
+            target = root / "xdg-run" / "systemd" / "private"
+            target.parent.parent.mkdir(mode=0o700)
+            target.parent.mkdir(mode=0o700)
+            listener.bind(str(source))
+            os.link(source, target)
+            mount = f"29 1 1:1 / / rw - ext4 root rw\n31 29 0:44 /host {target} rw - tmpfs tmpfs rw\n"
+            check(root, source, mount, fresh=True)
+            with self.assertRaisesRegex(ValueError, "mounted privately"):
+                check(root, source, "", fresh=True)
+            with self.assertRaisesRegex(ValueError, "mounted privately"):
+                check(root, source, mount.replace("rw -", "rw shared:5 -"), fresh=True)
+            (target.parent.parent / "podman").mkdir()
+            check(root, source, mount, fresh=False)
+            with self.assertRaisesRegex(ValueError, "private Full"):
+                check(root, source, mount, fresh=True)
+            target.unlink()
+            target.symlink_to(source)
+            with self.assertRaisesRegex(ValueError, "current user's manager socket"):
+                check(root, source, mount, fresh=False)
+
+    def test_full_stop_requires_the_original_mount_namespace(self):
+        _, manifest = fixture()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            driver = D["Driver"](root, root, manifest, {"scope": "full"}, ["boot", 1, 2])
+            D["write_journal"](root, {**driver.state, "mount_namespace": [5, 6]})
+            with patch.dict(G, {"full_mount_identity": lambda root, *, fresh: [5, 7]}):
+                with patch.object(driver, "engine") as podman:
+                    with self.assertRaisesRegex(ValueError, "mount namespace differs"):
+                        driver.stop([])
+                    podman.assert_not_called()
+            with patch.dict(G, {"full_mount_identity": lambda root, *, fresh: [5, 6]}):
+                driver.stop([])
+
+    def test_stop_recovers_owned_initialized_container_after_interrupted_run(self):
+        _, manifest = fixture()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            driver = D["Driver"](root, root, manifest, {"scope": "full"}, ["boot", 1, 2])
+            entry = {"id": D["MEMORY"], "kind": "oci", "container": "owned-memory"}
+            D["write_journal"](root, {**driver.state, "entries": [entry]})
+            with patch.object(driver, "container_status", side_effect=[("initialized", 0), ("exited", 2)]) as status, \
+                    patch.object(driver, "engine") as engine:
+                driver.stop([])
+            engine.assert_called_once_with("stop", "--time", "10", "owned-memory", store="oci")
+            self.assertEqual(status.call_count, 2)
+            self.assertTrue(json.loads((root / D["JOURNAL"]).read_bytes())["entries"][0]["stopped"])
+
+    def test_vulkan_stop_waits_for_gpu_release_without_weakening_other_native_stops(self):
+        _, manifest = fixture()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            driver = D["Driver"](root, root, manifest, {"scope": "full"}, ["boot", 1, 2])
+            entries = [{"id": name, "kind": "native", "pid": pid}
+                       for name, pid in (("vulkan", 101), ("gateway", 102), (D["WIKI_WORKER"], 103))]
+            D["write_journal"](root, {**driver.state, "entries": entries})
+            observed = []
+
+            def stop(entry, token, timeout):
+                self.assertEqual(token, driver.state["token"] + "-" + entry["id"])
+                observed.append((entry["id"], timeout))
+
+            with patch.dict(G, {"stop_native": stop}):
+                driver.stop([])
+            self.assertEqual(observed, [(D["WIKI_WORKER"], 60_000), ("gateway", 10_000), ("vulkan", 60_000)])
+            self.assertTrue(all(entry["stopped"] for entry in json.loads((root / D["JOURNAL"]).read_bytes())["entries"]))
+
+    def test_stop_refuses_initialized_container_that_remains_initialized(self):
+        _, manifest = fixture()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            driver = D["Driver"](root, root, manifest, {"scope": "full"}, ["boot", 1, 2])
+            entry = {"id": D["MEMORY"], "kind": "oci", "container": "owned-memory"}
+            D["write_journal"](root, {**driver.state, "entries": [entry]})
+            with patch.object(driver, "container_status", return_value=("initialized", 0)), \
+                    patch.object(driver, "engine") as engine:
+                with self.assertRaisesRegex(ValueError, "owned OCI service did not stop"):
+                    driver.stop([])
+            engine.assert_called_once_with("stop", "--time", "10", "owned-memory", store="oci")
+            self.assertFalse(json.loads((root / D["JOURNAL"]).read_bytes())["entries"][0].get("stopped", False))
 
     def test_memory_readiness_requires_the_authenticated_production_backend(self):
         _, manifest = fixture()
@@ -504,6 +887,19 @@ class TestServicePlan(unittest.TestCase):
                     D["validate_plan"](plan, manifest, "full", GEMMA)
         with patch.dict(gateway["env"], {"LLM_URL": "http://other-runtime.invalid"}):
             with self.assertRaisesRegex(ValueError, "owned selected Vulkan"):
+                D["validate_plan"](plan, manifest, "full", GEMMA)
+        for key, value in (("BUNKER_LOCAL_LLM_SOCKET", "/tmp/foreign.sock"),
+                           ("BUNKER_BOOTSTRAP_USER_ID", "usr_" + "0" * 32),
+                           ("BUNKER_INSTALLED_CODER_TOOL_ENABLED", "false")):
+            with self.subTest(key=key), patch.dict(gateway["env"], {key: value}):
+                with self.assertRaisesRegex(ValueError, "owned selected Vulkan"):
+                    D["validate_plan"](plan, manifest, "full", GEMMA)
+        with patch.dict(vulkan, {"argv": ["127.0.0.1" if v == "@vulkan-host" else v for v in vulkan["argv"]]}):
+            with self.assertRaisesRegex(ValueError, "advertise the accepted model"):
+                D["validate_plan"](plan, manifest, "full", GEMMA)
+        coder = next(row for row in rows if row["id"] == D["CODER"])
+        with patch.dict(coder, {"workspace_user": "rc19-coder"}):
+            with self.assertRaisesRegex(ValueError, "installed workspace owner"):
                 D["validate_plan"](plan, manifest, "full", GEMMA)
         for argv in ([*vulkan["argv"], "-c", "8192"], [*vulkan["argv"][:-1], "2"],
                      ["8192" if val == "20992" else val for val in vulkan["argv"]]):
@@ -632,6 +1028,93 @@ class TestServicePlan(unittest.TestCase):
                 self.assertIn(f"type=bind,source={catalog},target={D['N8N_CATALOG_TARGET']},ro", bridge_call.args)
                 self.assertEqual(bridge_call.kwargs["process_env"], {"BUNKER_MODULE_SIGNING_KEY": driver.module_key("n8n")})
                 self.assertIn("--read-only", bridge_call.args)
+
+    def test_n8n_enrollment_uses_stock_allowlist_and_private_files(self):
+        flow = {"alias": "qa-receipt", "display_name": "QA receipt", "description": "Local fixture",
+                "workflow_id": "test-1", "webhook_path": "/webhook/qa-receipt"}
+        data = {"schema": D["N8N_CONFIG_SCHEMA"], "api_key": "a" * 32,
+                "webhook_authorization": "Bearer " + "b" * 32, "workflows": [flow]}
+        result = D["parse_n8n_config"](json.dumps(data).encode())
+        self.assertEqual(json.loads(result["workflows.json"]), {"workflows": [flow]})
+        self.assertEqual(result["api-key"], b"a" * 32)
+        for invalid in ([], [flow, flow], [flow | {"webhook_path": "https://external.example/"}],
+                        [flow | {"timeout_seconds": True}]):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                D["parse_n8n_config"](json.dumps(data | {"workflows": invalid}).encode())
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp).resolve() / "config.json"
+            path.write_text(json.dumps(data))
+            path.chmod(0o644)
+            with self.assertRaisesRegex(ValueError, "owner-only"):
+                D["read_n8n_config"](path)
+            path.chmod(0o600)
+            self.assertEqual(D["read_n8n_config"](path), result)
+
+    def test_n8n_admin_waits_for_editor_routes_after_engine_readiness(self):
+        plan, manifest = fixture()
+        row = next(r for r in plan["profiles"]["full"] if r["id"] == D["N8N_ENGINE"])
+        driver = D["Driver"](Path("/component"), Path("/media"), manifest, {"scope": "full"}, "owned-test")
+        with patch.dict(G, {"probe": Mock()}) as namespace:
+            driver.n8n_admin_ready(row, 100, lambda: True)
+            self.assertEqual([call.args[0]["probe"] for call in namespace["probe"].call_args_list],
+                             ["/healthz/readiness", "/rest/settings"])
+
+    def test_enrolled_n8n_waits_for_route_registration_but_refuses_bad_key(self):
+        plan, manifest = fixture()
+        bridge = next(r for r in plan["profiles"]["full"] if r["id"] == D["N8N_BRIDGE"])
+        driver = D["Driver"](Path("/component"), Path("/media"), manifest, {"scope": "full"}, "owned-test")
+        driver.n8n_ports = {D["N8N_ENGINE"]: 18096}
+        entry = {"container": "test-bridge"}
+        with patch.dict(G, {"probe": Mock(), "time": SimpleNamespace(monotonic=lambda: 10, sleep=Mock())}):
+            with patch.object(driver, "engine", side_effect=[SimpleNamespace(returncode=1, stderr="HTTP/1.1 404 Not Found"),
+                                                             SimpleNamespace(returncode=0, stderr="HTTP/1.1 200 OK")]) as engine:
+                driver.n8n_ready(bridge, entry, 100, lambda: True)
+                self.assertEqual(engine.call_count, 2)
+            with patch.object(driver, "engine", return_value=SimpleNamespace(returncode=1, stderr="HTTP/1.1 401 Unauthorized")) as engine:
+                with self.assertRaisesRegex(ValueError, "HTTP 401"):
+                    driver.n8n_ready(bridge, entry, 100, lambda: True)
+                self.assertEqual(engine.call_count, 1)
+
+    def test_enrolled_n8n_engine_is_not_published_and_bridge_uses_file_secrets(self):
+        plan, manifest = fixture()
+        engine, bridge = [row for row in plan["profiles"]["full"] if row["id"] in
+                          {D["N8N_ENGINE"], D["N8N_BRIDGE"]}]
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            origin = root / "original" / "state"
+            driver = D["Driver"](root, root, manifest, {"scope": "full"}, "owned-test", resume_state=origin)
+            driver.module_secret = "fake-module-secret"
+            driver.n8n_mode = "enrolled"
+            driver.n8n_ports = {row["id"]: row["port"] for row in (engine, bridge)}
+            driver.n8n_network = "owned-private-n8n"
+            (origin / "n8n-engine/n8n-data").mkdir(parents=True, mode=0o700)
+            (origin / "module-n8n/bridge-data").mkdir(parents=True, mode=0o700)
+            with patch.object(driver, "engine") as podman:
+                for row in (engine, bridge):
+                    env = {key: driver.expand(value, row, driver.n8n_ports) for key, value in row["env"].items()}
+                    driver.container(row, {"container": row["id"]}, [], env, None)
+                engine_call, bridge_call = podman.call_args_list
+                self.assertIn("--network=owned-private-n8n", engine_call.args)
+                self.assertNotIn("--publish", engine_call.args)
+                self.assertIn("N8N_LISTEN_ADDRESS=0.0.0.0", engine_call.args)
+                self.assertIn("--network=owned-private-n8n", bridge_call.args)
+                self.assertIn(f"127.0.0.1:{bridge['port']}:{bridge['port']}", bridge_call.args)
+                self.assertIn(f"N8N_BASE_URL=http://n8n-engine:{engine['port']}", bridge_call.args)
+                self.assertIn("N8N_WORKFLOW_MODE=enrolled", bridge_call.args)
+                self.assertIn("N8N_API_KEY_FILE=/etc/bunker-n8n/api-key", bridge_call.args)
+                self.assertIn(f"type=bind,source={origin / 'module-n8n/bridge-data'},target=/var/lib/bunker-n8n,rw", bridge_call.args)
+                self.assertIn(f"type=bind,source={root / 'n8n-local/api-key'},target=/etc/bunker-n8n/api-key,ro", bridge_call.args)
+
+    def test_enrolled_definition_requires_exact_apple_pin(self):
+        raw = b"id: n8n\nruntime:\n  endpoint: http://bunker-module-n8n:8096\n#"
+        raw += b"x" * (3934 - len(raw))
+        digest = hashlib.sha256(raw).hexdigest()
+        doc = {"n8n_enrolled": {"sha256": digest, "text": raw.decode()}}
+        with patch.dict(G, {"N8N_ENROLLED_PIN": digest}):
+            self.assertIn(b"endpoint: http://127.0.0.1:18097", D["enrolled_n8n_definition"](doc, 18097))
+            changed = raw[:-1] + b"y"
+            with self.assertRaisesRegex(ValueError, "differs from Apple"):
+                D["enrolled_n8n_definition"]({"n8n_enrolled": {"text": changed.decode(), "sha256": hashlib.sha256(changed).hexdigest()}}, 18097)
 
     def test_stock_registry_changes_only_endpoint_and_rejects_enrolled_variants(self):
         definitions, ports = {}, {}
@@ -927,9 +1410,9 @@ class TestOwnership(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "loopback-only"):
                 D["namespace"]()
 
-    def driver(self, directory):
+    def driver(self, directory, scope="basic"):
         _, manifest = fixture()
-        return D["Driver"](Path(directory), Path(directory) / "prepared", manifest, {"scope": "basic"}, ["boot", 1, 2])
+        return D["Driver"](Path(directory), Path(directory) / "prepared", manifest, {"scope": scope}, ["boot", 1, 2])
 
     def test_summary_fixture_rejects_swapped_dates(self):
         helper = runpy.run_path(str(ROOT / "check-rc19-dataclerk-wiring.py"))["fixture_summary_facts"]
@@ -1016,7 +1499,7 @@ class TestOwnership(unittest.TestCase):
 
     def test_coder_registers_manifest_and_shares_only_the_derived_key(self):
         with tempfile.TemporaryDirectory() as directory:
-            driver = self.driver(directory)
+            driver = self.driver(directory, "full")
             token = "a" * 64
             driver.module_secret = token
             driver.state["identity"]["model"] = "gemma"
@@ -1028,7 +1511,7 @@ class TestOwnership(unittest.TestCase):
             (driver.root / "logs").mkdir()
             receipt = {"id": name, "kind": "native"}
             driver.state["entries"].append(receipt)
-            row = {"port": 18094, "workspace_user": "rc19-coder", "coder_job_manifest": D["CODER_JOB_MANIFEST"]}
+            row = {"port": 18094, "workspace_user": "@installed-owner", "coder_job_manifest": D["CODER_JOB_MANIFEST"]}
             with patch.object(driver, "spawn", return_value=lambda: True) as spawn, \
                     patch.object(driver, "coder_podman_env", return_value={"DBUS_SESSION_BUS_ADDRESS": "test-bus"}):
                 self.assertTrue(driver.start_coder(row, receipt, {"vulkan": 18081}, None)())
@@ -1038,8 +1521,22 @@ class TestOwnership(unittest.TestCase):
             self.assertNotIn(token, worker_env.values())
             self.assertNotIn("DBUS_SESSION_BUS_ADDRESS", api_env)
             self.assertEqual(api_env["CODER_LISTEN_HOST"], "127.0.0.1")
+            self.assertEqual(json.loads(api_env["CODER_WORKSPACE_ACL_JSON"]), {"rc19-test": [driver.installed_owner]})
+            self.assertRegex(driver.installed_owner, r"^usr_[a-f0-9]{32}$")
             self.assertEqual(worker_env["CODER_LLM_MODEL"], "gemma")
             self.assertEqual((driver.root / "state/gateway/modules/coder/module.yaml").read_text(), "id: coder\n")
+
+    def test_full_socket_and_owner_bindings_are_run_local(self):
+        with tempfile.TemporaryDirectory(dir="/tmp") as directory:
+            driver = self.driver(str(Path(directory).resolve()), "full")
+            host = driver.expand("@vulkan-host", {}, {})
+            endpoint = driver.expand("@vulkan-socket", {}, {})
+            self.assertEqual(host, "127.0.0.1," + endpoint)
+            self.assertEqual(Path(endpoint), driver.root / "state/vulkan/chat.sock")
+            self.assertEqual(driver.expand("@installed-owner", {}, {}), driver.installed_owner)
+            self.assertNotEqual(driver.installed_owner, self.driver(directory, "full").installed_owner)
+            with self.assertRaisesRegex(ValueError, "require Full"):
+                self.driver(directory).expand("@installed-owner", {}, {})
 
     def test_oci_refuses_foreign_owner_and_nonzero_job(self):
         with tempfile.TemporaryDirectory() as directory:

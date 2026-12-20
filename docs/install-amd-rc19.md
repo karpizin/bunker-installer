@@ -96,6 +96,55 @@ the initial failure and choose a new state for a later authorized retry.
 `prepared: true` means verified bytes and selection are staged. It is not
 an installed Basic/Full profile or permission to launch the old platform.
 
+For an isolated Basic or Full with the signed medium attached, avoid duplicating its
+immutable payload. Inside the same private mount namespace that will own
+activation and stop, create a fresh mode-0700 state directory owned by the
+non-root operator and a `payload` mount point. The privileged namespace setup
+bind-mounts the exact selected payload at that mount point, then remounts
+the bind read-only (`mount --bind`, followed by `mount -o remount,bind,ro`).
+For Full the verified media's `payload/` may be used directly if it contains
+exactly the selection. For Basic, create an owner-controlled separate view
+with hardlinks only to the 21 selected signed files, retaining their original
+relative paths; do not link other profiles or additional models. Do not write
+to the linked files or change their permissions. Bind the selected view
+read-only before preparing Basic.
+Do not perform these mounts in the host mount namespace. Drop privileges to
+the operator before running:
+
+```sh
+python3 -B install-amd-rc19.py prepare --media-root "$MEDIA" \
+  --manifest-sha256 "$REVIEWED_SHA" --scope full --model gemma-4-e4b-it-q6-k \
+  --state-dir "$FULL_PREPARED" --reuse-readonly-payload
+```
+
+This verifies the complete signed selection and matching source inodes, then
+writes only the trust controls and receipt (`payload_mode: readonly-bind`).
+Replay uses the same flag and refuses changed or writable payload mounts,
+missing/extra files, or a different selection. Activation rechecks the
+read-only mount and all hashes; ordinary copy preparation keeps its existing
+behavior. Keep the medium and mount alive for the entire
+run; extracted OCI and writable service state remain disjoint. After the
+owned stop, leaving the private mount namespace releases the bind without
+changing the signed medium. A detached bind is not a prepared installation.
+
+For startup diagnostics, after the coordinator and driver have written their
+owned Full journals, run the read-only observer as the same operator. It does
+not invoke Podman or read application log contents, credentials, or command
+arguments into its output. Stream the evidence to another filesystem when
+investigating write failures:
+
+```sh
+python3 -B observe-amd-rc19-start.py --runtime "$FULL_RUNTIME" \
+  --manifest-sha256 "$REVIEWED_SHA" --keeper-pid "$NAMESPACE_KEEPER" --watch
+```
+
+The observer checks the recorded boot, keeper owner and namespaces, records
+launch/application log sizes and timestamps, container metadata presence and
+owned init/conmon wait states. It exits when startup leaves `starting`.
+For a stopped run, omit `--keeper-pid` and `--watch`; stale PID files are then
+recorded only as file metadata, not as live processes. This evidence does not
+replace a readiness receipt, change time budgets, or authorize a retry.
+
 ## Native activation handoff
 
 The original v1 envelope remains preparation-only. For RC19 AMD, prefer
@@ -116,6 +165,28 @@ includes the following:
   Complete and review the missing rows before sealing. A missing file, failed
   SHA-256 or different service image config digest blocks the v2 builder.
 - `activation.protocol` set to `bunker.amd395-activation-driver/v1`.
+
+For the reviewed Media Library successor only, use
+`build-rc19-amd64-qualified-successor.py` with the verified successor handoff,
+the reviewed OpenClaw component receipt SHA-256 and stopped journal, the
+verified AMD registry readback, and a fresh private output directory on the
+producer volume. A failed import receipt, including ENOSPC, cannot authorize
+staging. A receipt from VFS or from a store other than the dedicated
+OpenClaw Overlay cannot authorize staging either. Full uses private
+`openclaw-oci` and `openclaw-tmp` directories under its runtime; Basic and
+other modules do not use that store. The import qualification can mount a
+test filesystem at the runtime path and bind the prepared inputs from
+their original volume, without a second copy of the archives.
+The command keeps the shared run lock, uses hardlinks for all 70
+payloads, and writes a new unsigned manifest. It does not modify A07n, sign,
+install, or execute the candidate. Run
+`verify-rc19-amd64-qualified-successor.py` against the retained A07n,
+reviewed successor manifest SHA-256, handoff and OpenClaw receipt SHA-256.
+It rehashes the 72 assets, checks all 70 payload device/inode pairs against
+their original intake paths, and refuses extra files, changed profile
+selections, or unexpected service-plan differences. Store its stdout
+receipt outside both media directories before considering a separate
+signing operation.
 - `activation.profiles.basic` and `.full` each containing `gateway_port`,
   `console_port` (distinct loopback ports), and `timeout_seconds` (1 to 7200).
   The service rows still specify their own reviewed archive expansion
@@ -312,10 +383,16 @@ its CPython 3.14 archive with `stage-rc19-coder-amd64.py --python-minor 14`.
 The shared Ubuntu prerequisites must include `python3.14-venv` and its offline
 closure. The driver installs only the signed wheels into a private environment.
 Use `module-coder` after Vulkan with an empty `argv` and `env`, the signed
-job manifest and config digests, the archive expansion size, the synthetic
-`workspace_user` and `/health/ready`. Vulkan must advertise
-`--alias @selected-model`; the Full Gateway follows Coder, with
-`BUNKER_CODER_URL=@url:module-coder` and `BUNKER_MODULES_DIR=@state:modules`.
+job manifest and config digests, the archive expansion size,
+`workspace_user=@installed-owner` and `/health/ready`. Vulkan must advertise
+`--alias @selected-model --host @vulkan-host`; the native server listens on
+both the owned run-local Unix socket and the existing loopback TCP port.
+The Full Gateway follows Coder, with `BUNKER_CODER_URL=@url:module-coder`,
+`BUNKER_MODULES_DIR=@state:modules`, `BUNKER_LOCAL_LLM_SOCKET=@vulkan-socket`,
+the disabled HTTP fallback `LLM_URL=http://127.0.0.1:1`, and
+`BUNKER_BOOTSTRAP_USER_ID=@installed-owner`. As on Apple, the driver reserves
+one fresh `usr_` owner ID and uses it for both the Gateway bootstrap owner
+and Coder workspace ACL. Basic keeps its existing TCP-only binding.
 The driver registers the pinned module manifest, generates run-local
 credentials and shares its derived Coder key with the API and worker only.
 Coder jobs use a separate rootless Podman store, the digest-pinned image
@@ -328,7 +405,7 @@ Full Protocolist uses `protocolist_service()` for two rows backed by the
 same reviewed `module-protocolist` AMD64 carrier (UID/GID 999).
 `module-protocolist` starts the API with a signed loopback port and
 verifies audio/`whisper-gigaam` readiness. The Gateway follows the API
-and Vulkan with `LLM_URL=@url:vulkan` and
+and Vulkan with the same private local inference socket and
 `DEFAULT_AGENT_MODEL=@selected-model`; `protocolist-worker` follows
 the API and Gateway, has no listening port, and proves its own container
 heartbeat. Both containers use one owned data mount and the 11 signed,
@@ -347,7 +424,8 @@ F12/F25 checks on the actual Gemma E4B run.
 Full Memory uses the four roles from the signed Apple graph:
 `pgvector`, `memory-runtime`, `memory-runtime-worker` (the same Linux
 image with the stock worker command) and `module-memory`. Only pgvector
-owns persistent state; its socket uses the stock private tmpfs. The DB
+owns persistent state; on Linux its socket uses a private writable bind mount under
+the run's state with PostgreSQL's mapped UID/GID 999, while its root stays read-only. The DB
 and runtime credentials are generated for the run, and the same derived
 Memory token is delivered to the authenticated provider and Gateway.
 No file-backend fallback is allowed.
@@ -379,6 +457,53 @@ already available. Podman uses the namespace's local network and private
 graph/run roots; there is no image pull, port forwarding or access to a shared
 container daemon. Stopping does not remove images, work state, or logs.
 
+For new Full installations, the main private `oci` store uses native rootless
+Overlay, as does the already separate OpenClaw store. This avoids copying
+the entire image filesystem into each writable layer. Basic and the separate
+Coder and Wiki stores keep their existing storage configuration. Do not
+convert a stopped VFS store in place: Full resume verifies the original
+database paths and storage driver, and refuses a different backend. Qualify
+this change on a fresh isolated Linux Full before sealing a successor kit;
+existing signed media and stopped test evidence remain unchanged.
+
+For RC19, use a 300-second signed Basic activation allowance and a 900-second
+signed Full allowance, matching the stock Apple Full launch scenario. The
+Full allowance covers native and OCI preparation, image imports and service
+readiness. In the actual AMD acceptance run, the former 600-second envelope
+expired at the Protocolist API launch after Memory and OpenClaw had started;
+this did not prove a Protocolist application failure. Changing the allowance
+requires a new reviewed and signed manifest, not an override of a signed kit.
+
+Use a short, private runtime path (separate from the prepared payload and
+evidence directories) and a short run ID for Full. For example, on the AMD
+acceptance host use `RUNTIME_ROOT=$(mktemp -d "$HOME/r19.XXXXXXXX")` and
+`RUN_ID=amd-rc19-f01`. The root must remain on the same filesystem as the
+prepared directory. Podman 5.7.0 creates a pathname Unix-domain socket below
+`$RUNTIME_ROOT/$RUN_ID/xdg-run/libpod/tmp/rootlessport<random>/.bp.sock`.
+Linux permits at most 107 bytes in that pathname (excluding the terminating
+NUL). A 109-byte actual path reproduced a hang in the Memory provider's
+port helper before its application started; the same length was rejected
+by `AF_UNIX` bind. Keep the payload and full diagnostic evidence at their
+existing locations; only the runtime root and run ID need to be short. Do
+not replace the internal Memory network or loosen its authentication to
+work around the port helper.
+
+For Full only, the operator must also provision and retain a mount namespace
+with private propagation. Before start, create
+`$RUNTIME_ROOT/$RUN_ID/xdg-run/systemd` for the non-root runtime user (all
+three directories owned by that user and mode 0700, no symlinks or other
+files), and create an empty mountpoint named `private` there. Inside the
+retained mount namespace only, verify that
+`/run/user/<runtime-uid>/systemd/private` is the canonical socket owned by the
+runtime user, then bind that socket file to the mountpoint. Do not mount the
+user runtime directory; the single socket is needed by Podman's host-side
+internal DNS helper and must not be passed into any container. Run the
+coordinator as the non-root user inside both namespaces. Keep the same
+namespaces and socket bind through confirmed stop; preserve the journal on
+any refusal. The signed driver checks the socket inode and private mount,
+records the mount namespace, and refuses a stop in a different one. Basic
+must still use a new run ID without precreating its run directory.
+
 The driver writes a single JSON object to stdout: `schema` (the protocol above),
 `identity` containing `release`, `run_id`, `scope`, `model`, `manifest_sha256`,
 and the canonical `prepared` directory, `result` (`ready` or `stopped`), and
@@ -400,8 +525,70 @@ python3 -B activate-amd-rc19.py start --prepared "$PREPARED" \
 ```
 
 Use the same identity and arguments with `stop` to retire the owned run.
+After the owned services have stopped, the driver allows a bounded grace
+period for the loopback ports to become bindable. A port that remains
+occupied still blocks a successful stop receipt.
+The native Vulkan runtime is allowed up to 60 seconds to release its GPU
+resources after SIGTERM, as is the Wiki worker. Other native services keep
+the existing 10-second grace; a process that still has not exited is a
+recovery-required failure, not a successful stop.
+
 An ambiguous start, failed readiness or failed stop retains the exclusive
 slot, first failure and private logs; it does not restart automatically or
 release the slot for Full. Keep the driver, prepared state and runtime journal
 unchanged until an explicit stop/recovery can be verified. No cleanup or
 legacy service restart is performed by the coordinator.
+A normal `start` still creates fresh state. A kit that includes the
+resume-capable signed driver can use `resume` with a fresh `--run-id`
+and `--resume-from` set to the last cleanly stopped run of the same profile. Keep the
+same `--runtime-root`, prepared path, manifest digest, and model. This
+creates new service processes and logs on the original installation state.
+The old run cannot be forked into another successor; a failed old stop or
+changed selection is refused.
+Verify that the original account and chat reopen before accepting B05/B06.
+
+For Full, preprovision the new run's private user-manager socket bind just as
+for the first start. The clean-stop receipt binds the original installation
+directories and Gateway databases to their filesystem identities. The
+installation retains its Coder owner, module keys, database credentials and
+n8n encryption key in a private installation record; each run gets new model
+grants, native sockets and logs. Existing OCI image stores and static Geo
+content are reused without loading the signed images and packs again.
+The Podman graph root, run root, temporary directory and Memory network
+configuration remain bound to the original installation. The driver checks
+all four owned OCI stores are inactive and validates the paths recorded in
+their database before declaring a clean stop or accepting a resume.
+The original Qdrant collections are verified instead of restoring the English
+snapshot or creating a new multilingual collection. As in the Apple Wiki
+worker, a completed archive is skipped when its exact provenance count and
+checkpoint agree; a partial archive retains its original checkpoint.
+Do not treat old Full runs without these clean-stop and installation records
+as resume-capable. Verify a same-candidate Full stop and resume with the
+original account, chat, documents, module data, Geo workspace and unchanged
+Wiki checkpoints before accepting F20. Verify background indexing starts or
+continues from the retained cursor; completion is not an acceptance gate.
+
+### Local n8n enrollment (Full only)
+
+The signed registry contains the exact Apple enrolled definition alongside
+the default unenrolled definition. Default Full remains unenrolled; the
+owner explicitly selects `--n8n-admin` on a fresh Full or a clean Full
+resume to provision the local workflow through the editor on its owned
+loopback port. No external accounts or workflows are provisioned by the
+installer. Stop that generation normally, then resume with a fresh run ID,
+the same prepared selection and `--n8n-config /absolute/owner-only.json`.
+Use the Apple `bunker.macos-full-n8n/v1` configuration with a private API
+key, webhook authorization and explicit workflow allowlist (mode 0600).
+The subsequent enrolled resume retains that private configuration unless
+the owner explicitly switches to admin mode or supplies a new configuration.
+
+The driver projects the signed enrolled definition into a generation-local
+registry, preserves the original state and encryption key, and mounts the
+catalog and credentials read-only. In enrolled mode the engine and bridge
+use a separate owned internal network; only the bridge is published on
+Full's loopback, not the editor. Core enables the five installed n8n tools
+only for that mode after the authenticated bridge readiness check. The
+normal approval and workflow allowlist are required; Community owner keys
+remain supported as in Apple 1.2. Verify a real single execution, approval
+and replay refusals, status tool readback without another execution, then
+normal stop. A component qualification is not an installed F10 pass.

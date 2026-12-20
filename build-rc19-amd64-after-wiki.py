@@ -131,13 +131,74 @@ def preflight():
         D["free_port"](port)
 
 
-def build(source, intake, wiki_run, operator, work, timeouts, *, repair=repair_on_amd, check_host=preflight):
+def stage_unsigned(source, prepared, work, *, hardlink):
+    media, review = work / "media", work / "review"
+    for path in (media, review):
+        path.mkdir(mode=0o700)
+    bindings = list(STAGE["INTAKE"]["parse_bindings"](
+        PREP["control"](prepared, "input-bindings.tsv").decode("ascii").splitlines()))
+    readback = decode(PREP["control"](prepared, "input-readback.json"))
+    receipt = STAGE["stage"](source, media, bindings, readback, hardlink=hardlink)
+    write(work / "staging-receipt.json", receipt)
+    return media, review
+
+
+def finish_unsigned(prepared, work, media, review, timeouts, report):
+    LAYOUT["assemble"](prepared, media, work / "staging-receipt.json", review, timeouts)
+    manifest = review / I["MANIFEST"]
+    report.update(result="unsigned_ready_for_review", verified_inputs=70, manifest=str(manifest),
+                  manifest_sha256=hashlib.sha256(manifest.read_bytes()).hexdigest(),
+                  finished_utc=datetime.now(timezone.utc).isoformat())
+    write(work / "build-receipt.json.partial", report)
+    (work / "build-receipt.json.partial").rename(work / "build-receipt.json")
+    return report
+
+
+def first_refusal(work, report, phase, error):
+    try:
+        write(work / "first-refusal.json", report | {"result": "refused", "phase": phase,
+              "first_failure": str(error), "observed_utc": datetime.now(timezone.utc).isoformat()})
+    except OSError:
+        pass
+
+
+def reviewed_resume(source, prior, pins, digest):
+    refusal = decode(PREP["control"](prior, "first-refusal.json"))
+    PREP["verify_fields"](refusal, {"release": I["RELEASE"], "target": I["TARGET"], "signed": False,
+                                  "installed": False, "result": "refused", "phase": "stage"}, "prior build refusal")
+    require(refusal["first_failure"].startswith(f"[Errno {errno.ENOSPC}] ")
+            and all(not os.path.lexists(prior / name) for name in ("staging-receipt.json", "build-receipt.json")),
+            "expected an incomplete attempt stopped by ENOSPC during staging")
+    prepared = PREP["private_dir"](prior / "prepared")
+    require(hashlib.sha256(PREP["control"](prepared, "handoff.json")).hexdigest() == digest,
+            "prior handoff does not match the reviewed SHA-256")
+    handoff = decode(PREP["control"](prepared, "handoff.json"))
+    _, checked, _, _, _ = LAYOUT["verified_controls"](prepared)
+    qualified = decode(PREP["control"](prior, "n8n-receipts.json"))
+    repaired = PREP["private_dir"](Path(qualified["repair_dir"]))
+    require(repaired.parent == prior / "repair", "repaired bridge must belong to the prior attempt")
+    bridge, receipts = PREP["qualified_binding"](source, repaired, pins)
+    require(qualified["files_sha256"] == receipts == handoff["component_evidence_sha256"]
+            and checked == pins | {D["N8N_BRIDGE"]: bridge}, "verified handoff no longer matches the qualified inputs")
+    return prepared
+
+
+def build(source, intake, wiki_run, operator, work, timeouts, *, hardlink=False, resume_work=None,
+          handoff_sha256=None, repair=repair_on_amd, check_host=preflight):
     source = I["canonical_dir"](source)
     intake, wiki_run, operator, work = map(PREP["private_dir"], (intake, wiki_run, operator, work))
     require(wiki_run.parent == intake and source in intake.parents and source in work.parents
             and not any(a == b or a in b.parents or b in a.parents
                         for a, b in ((intake, work), (operator, work), (intake, operator))),
             "expected distinct AMD intake, operator inputs and owned build root")
+    require((resume_work is None and handoff_sha256 is None)
+            or (hardlink and resume_work is not None and isinstance(handoff_sha256, str)
+                and I["HASH"].fullmatch(handoff_sha256)),
+            "resume requires --hardlink-payload, the prior work directory and its reviewed handoff SHA-256")
+    if resume_work is not None:
+        resume_work = PREP["private_dir"](resume_work)
+        require(resume_work.parent == source and work.parent == source and resume_work != work
+                and resume_work not in (intake, operator), "expected a distinct prior build root under AMD home")
     with shared_lock(intake) as fd:
         require(not any(work.iterdir()), "build root must be empty; retain previous attempts")
         require(set(timeouts) == {"basic", "full"} and all(type(value) is int and 1 <= value <= 7200
@@ -145,10 +206,19 @@ def build(source, intake, wiki_run, operator, work, timeouts, *, repair=repair_o
                 "activation timeouts must satisfy the signed policy range")
         check_host()
         phase = "wiki_completion"
-        report = {"release": I["RELEASE"], "target": I["TARGET"], "signed": False, "installed": False}
+        report = {"release": I["RELEASE"], "target": I["TARGET"], "signed": False, "installed": False,
+                  "staging_mode": "hardlink" if hardlink else "copy"}
         try:
             pins = PREP["A"]["inputs"](bindings_dir=operator)
             write(work / "wiki-completion.json", wiki_completion(wiki_run, pins))
+            if resume_work is not None:
+                phase = "reviewed_resume"
+                prepared = reviewed_resume(source, resume_work, pins, handoff_sha256)
+                report.update(resumed_from=str(resume_work), handoff_sha256=handoff_sha256)
+                phase = "stage"
+                media, review = stage_unsigned(source, prepared, work, hardlink=hardlink)
+                phase = "unsigned_manifest"
+                return finish_unsigned(prepared, work, media, review, timeouts, report)
             phase = "n8n_pair"
             repair_parent = work / "repair"
             repair_parent.mkdir(mode=0o700)
@@ -165,28 +235,11 @@ def build(source, intake, wiki_run, operator, work, timeouts, *, repair=repair_o
             require(handoff["status"] == "ready_for_staging" and handoff["verified_input_count"] == 70,
                     "expected exactly 70 verified payload inputs")
             phase = "stage"
-            media, review = work / "media", work / "review"
-            for path in (media, review):
-                path.mkdir(mode=0o700)
-            bindings = list(STAGE["INTAKE"]["parse_bindings"](
-                PREP["control"](prepared, "input-bindings.tsv").decode("ascii").splitlines()))
-            readback = decode(PREP["control"](prepared, "input-readback.json"))
-            staging_receipt = work / "staging-receipt.json"
-            write(staging_receipt, STAGE["stage"](source, media, bindings, readback))
+            media, review = stage_unsigned(source, prepared, work, hardlink=hardlink)
             phase = "unsigned_manifest"
-            LAYOUT["assemble"](prepared, media, staging_receipt, review, timeouts)
-            report.update(result="unsigned_ready_for_review", verified_inputs=70, manifest=str(review / I["MANIFEST"]),
-                          manifest_sha256=hashlib.sha256((review / I["MANIFEST"]).read_bytes()).hexdigest(),
-                          finished_utc=datetime.now(timezone.utc).isoformat())
-            write(work / "build-receipt.json.partial", report)
-            (work / "build-receipt.json.partial").rename(work / "build-receipt.json")
-            return report
+            return finish_unsigned(prepared, work, media, review, timeouts, report)
         except FAILURES as error:
-            try:
-                write(work / "first-refusal.json", report | {"result": "refused", "phase": phase,
-                      "first_failure": str(error), "observed_utc": datetime.now(timezone.utc).isoformat()})
-            except OSError:
-                pass
+            first_refusal(work, report, phase, error)
             raise
 
 
@@ -196,11 +249,15 @@ def main():
         parser.add_argument("--" + name, type=Path, required=True)
     for scope in ("basic", "full"):
         parser.add_argument(f"--{scope}-timeout-seconds", type=int, required=True)
+    parser.add_argument("--hardlink-payload", action="store_true", help="Link payload files; never fall back to copying")
+    parser.add_argument("--resume-work", type=Path, help="Reuse a reviewed handoff from a failed staging attempt")
+    parser.add_argument("--handoff-sha256", help="Independently reviewed SHA-256 of the prior prepared/handoff.json")
     args = parser.parse_args()
     os.umask(0o077)
     try:
         report = build(Path.home().resolve(), args.intake, args.wiki_run, args.operator_dir, args.work,
-                       {"basic": args.basic_timeout_seconds, "full": args.full_timeout_seconds})
+                       {"basic": args.basic_timeout_seconds, "full": args.full_timeout_seconds},
+                       hardlink=args.hardlink_payload, resume_work=args.resume_work, handoff_sha256=args.handoff_sha256)
     except Busy as error:
         parser.exit(75, f"{error}\n")
     except FAILURES as error:

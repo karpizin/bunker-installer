@@ -3,6 +3,7 @@ import errno
 import hashlib
 import importlib.util
 import json
+import os
 from pathlib import Path
 import runpy
 import subprocess
@@ -10,6 +11,7 @@ import sys
 import tempfile
 import unittest
 from unittest.mock import Mock, call, patch
+from types import SimpleNamespace
 
 
 ENTRY = Path(__file__).resolve().parents[1] / "install-amd-rc19.py"
@@ -27,6 +29,18 @@ def openssl(*args):
 
 
 class TestInstallAMDRC19(unittest.TestCase):
+    def test_n8n_options_are_only_full_admin_or_resume(self):
+        control = ACTIVATION["control"]
+        root = Path("/not-started")
+        for action, scope, options in (("start", "basic", {"n8n_admin": True}),
+                                       ("start", "full", {"n8n_config": root}),
+                                       ("resume", "full", {"n8n_admin": True, "n8n_config": root}),
+                                       ("stop", "full", {"n8n_admin": True})):
+            if action == "resume":
+                options = options | {"resume_from": "amd-rc19-first"}
+            with self.subTest(action=action, scope=scope), self.assertRaisesRegex(ValueError, "invalid Full n8n activation mode"):
+                control(action, root, root, "amd-rc19-test", "a" * 64, scope, MODEL, **options)
+
     def setUp(self):
         scratch = tempfile.TemporaryDirectory()
         self.addCleanup(scratch.cleanup)
@@ -62,8 +76,20 @@ class TestInstallAMDRC19(unittest.TestCase):
         openssl("dgst", "-sha256", "-sign", self.private, "-out", self.media / INSTALL.SIGNATURE, manifest)
         return hashlib.sha256(manifest.read_bytes()).hexdigest()
 
-    def run_kit(self, scope="basic", action="verify", model=MODEL, state=None):
-        return INSTALL.run(action, self.media, self.sha, scope, model, state, key_fingerprint=self.test_fingerprint)
+    def run_kit(self, scope="basic", action="verify", model=MODEL, state=None, *, payload_mode=None):
+        return INSTALL.run(action, self.media, self.sha, scope, model, state, key_fingerprint=self.test_fingerprint,
+                           payload_mode=payload_mode)
+
+    def mount_fixture(self, scope="full"):
+        self.state.mkdir(mode=0o700)
+        (self.state / "payload").mkdir()
+        for row in INSTALL.selection(self.manifest, scope, MODEL):
+            target = self.state / row["path"]
+            target.parent.mkdir(parents=True, exist_ok=True)
+            os.link(self.media / row["path"], target)
+
+    def run_readonly(self, scope="full"):
+        return self.run_kit(scope=scope, action="prepare", state=self.state, payload_mode=INSTALL.READONLY_PAYLOAD)
 
     def test_exact_basic_and_full_selections(self):
         basic = self.run_kit()
@@ -135,6 +161,79 @@ class TestInstallAMDRC19(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "unselected files|selection differs"):
                 self.run_kit(action="prepare", state=self.state, model=OTHER)
 
+    def test_readonly_full_preparation_reuses_every_inode_and_replays(self):
+        self.mount_fixture()
+        original_verify = INSTALL.verify_asset
+
+        def verify_only(media, row, destination=None):
+            self.assertIsNone(destination)
+            return original_verify(media, row)
+
+        with patch.object(INSTALL, "check_host"), patch.object(INSTALL.os, "statvfs", return_value=SimpleNamespace(f_flag=os.ST_RDONLY)), \
+                patch.object(INSTALL, "verify_asset", side_effect=verify_only):
+            result = self.run_readonly()
+            receipt = self.state / INSTALL.RECEIPT
+            stamp = receipt.stat().st_ino, receipt.stat().st_mtime_ns
+            self.assertEqual(result, self.run_readonly())
+            self.assertEqual(stamp, (receipt.stat().st_ino, receipt.stat().st_mtime_ns))
+            self.assertEqual(result["payload_mode"], INSTALL.READONLY_PAYLOAD)
+            self.assertEqual(INSTALL.receipt_payload_mode(self.state, "full"), INSTALL.READONLY_PAYLOAD)
+            for row in self.manifest["assets"].values():
+                self.assertTrue((self.state / row["path"]).samefile(self.media / row["path"]))
+            with self.assertRaisesRegex(ValueError, "invalid prepared payload mode"):
+                INSTALL.receipt_payload_mode(self.state, "basic")
+        with patch.object(INSTALL.os, "statvfs", return_value=SimpleNamespace(f_flag=0)):
+            with self.assertRaisesRegex(ValueError, "mounted read-only"):
+                INSTALL.require_readonly_payload(self.state, INSTALL.selection(self.manifest, "full", MODEL))
+
+    def test_readonly_payload_refuses_writable_and_extra_files(self):
+        self.mount_fixture()
+        with patch.object(INSTALL, "check_host"), patch.object(INSTALL.os, "statvfs", return_value=SimpleNamespace(f_flag=0)):
+            with self.assertRaisesRegex(ValueError, "mounted read-only"):
+                self.run_readonly()
+        self.assertFalse((self.state / INSTALL.RECEIPT).exists())
+        (self.state / "payload/extra").write_bytes(b"not signed")
+        with patch.object(INSTALL, "check_host"), patch.object(INSTALL.os, "statvfs", return_value=SimpleNamespace(f_flag=os.ST_RDONLY)):
+            with self.assertRaises((ValueError, FileNotFoundError)):
+                self.run_readonly()
+        self.assertFalse((self.state / INSTALL.RECEIPT).exists())
+
+    def test_readonly_payload_refuses_distinct_equal_bytes_and_partial_controls(self):
+        self.mount_fixture()
+        path = self.state / self.manifest["assets"]["gateway"]["path"]
+        data = path.read_bytes()
+        path.unlink()
+        path.write_bytes(data)
+        with patch.object(INSTALL, "check_host"), patch.object(INSTALL.os, "statvfs", return_value=SimpleNamespace(f_flag=os.ST_RDONLY)):
+            with self.assertRaisesRegex(ValueError, "not the signed media inode"):
+                self.run_readonly()
+            path.unlink()
+            os.link(self.media / self.manifest["assets"]["gateway"]["path"], path)
+            (self.state / INSTALL.MANIFEST).write_bytes(b"partial controls")
+            with self.assertRaisesRegex(ValueError, "only a pre-mounted payload"):
+                self.run_readonly()
+        self.assertFalse((self.state / INSTALL.RECEIPT).exists())
+
+    def test_readonly_reuse_is_not_a_verify_mode(self):
+        for scope in ("basic", "full"):
+            with self.assertRaisesRegex(ValueError, "only supported for preparation"):
+                self.run_kit(scope=scope, action="verify", state=self.state, payload_mode=INSTALL.READONLY_PAYLOAD)
+        self.assertFalse(self.state.exists())
+
+    def test_readonly_basic_only_admits_selected_assets_and_replays(self):
+        self.mount_fixture("basic")
+        with patch.object(INSTALL, "check_host"), patch.object(INSTALL.os, "statvfs", return_value=SimpleNamespace(f_flag=os.ST_RDONLY)):
+            result = self.run_readonly("basic")
+            self.assertEqual(result, self.run_readonly("basic"))
+            self.assertEqual(result["payload_mode"], INSTALL.READONLY_PAYLOAD)
+            self.assertEqual(INSTALL.receipt_payload_mode(self.state, "basic"), INSTALL.READONLY_PAYLOAD)
+            self.assertFalse((self.state / "payload/module-coder.bin").exists())
+            for row in INSTALL.selection(self.manifest, "basic", MODEL):
+                self.assertTrue((self.state / row["path"]).samefile(self.media / row["path"]))
+            os.link(self.media / "payload/module-coder.bin", self.state / "payload/module-coder.bin")
+            with self.assertRaisesRegex(ValueError, "unselected files"):
+                self.run_readonly("basic")
+
     def test_prepare_ignores_legacy_space_metadata(self):
         self.manifest["profiles"]["basic"].update(prepare_peak_bytes=1, min_free_after_bytes=10**18)
         self.sha = self.sign(self.manifest)
@@ -192,9 +291,10 @@ class TestActivateAMDRC19(unittest.TestCase):
         p.start()
         self.addCleanup(p.stop)
 
-    def activate_fixture(self, scope="basic"):
+    def activate_fixture(self, scope="basic", *, readonly=False, full_services=False):
         f = self.fixture
         driver = b"""import argparse, json, os
+from pathlib import Path
 p = argparse.ArgumentParser()
 p.add_argument('action')
 for key in ('prepared', 'runtime', 'run-id', 'scope', 'model', 'manifest-sha256'):
@@ -204,10 +304,20 @@ assert 'BUNKER_FIXTURE_SECRET' not in os.environ
 identity = {'release': 'v1.2.0-rc19', 'prepared': a.prepared, 'run_id': a.run_id, 'scope': a.scope,
             'model': a.model, 'manifest_sha256': a.manifest_sha256}
 services = ['gateway', 'console', 'vulkan', 'kiwix', 'qdrant', 'embeddings', 'wiki-indexer', 'whisper', 'piper']
+if a.scope == 'full':
+    services.extend(FULL_FIXTURE_SERVICES)
+runtime = Path(a.runtime)
+if a.action == 'start':
+    (runtime / 'state').mkdir(mode=0o700)
+elif a.action == 'resume':
+    journal = json.loads((runtime / 'activation.json').read_text())
+    assert (runtime.parent / journal['state_run_id'] / 'state' / 'chat').read_bytes() == b'fixture chat'
+    assert not (runtime / 'state').exists()
 print(json.dumps({'schema': 'bunker.amd395-activation-driver/v1', 'identity': identity,
-                  'result': 'ready' if a.action == 'start' else 'stopped',
-                  'healthy_services': services if a.action == 'start' else []}))
+                  'result': 'stopped' if a.action == 'stop' else 'ready',
+                  'healthy_services': [] if a.action == 'stop' else services}))
 """
+        driver = driver.replace(b"FULL_FIXTURE_SERVICES", repr(sorted(ACTIVATION["FULL_SERVICES"]) if full_services else []).encode("ascii"))
         (f.media / INSTALL.DRIVER_PATH).write_bytes(driver)
         plan = b"{}"
         (f.media / INSTALL.PLAN_PATH).write_bytes(plan)
@@ -235,12 +345,36 @@ print(json.dumps({'schema': 'bunker.amd395-activation-driver/v1', 'identity': id
         m["profiles"]["full"]["assets"].extend(sorted(INSTALL.FULL_ACTIVATION_DATA))
         f.sha = f.sign(m)
         with patch.object(INSTALL, "check_host"):
-            f.run_kit(scope=scope, action="prepare", state=f.state)
+            if readonly:
+                f.mount_fixture(scope)
+                with patch.object(INSTALL.os, "statvfs", return_value=SimpleNamespace(f_flag=os.ST_RDONLY)):
+                    f.run_readonly(scope)
+            else:
+                f.run_kit(scope=scope, action="prepare", state=f.state)
 
-    def control(self, action, scope="basic", run_id=None, model=MODEL):
+    def control(self, action, scope="basic", run_id=None, model=MODEL, resume_from=None):
         f = self.fixture
         return ACTIVATION["control"](action, f.state, self.runtime, run_id or self.id, f.sha, scope, model,
-                                     key_fingerprint=f.test_fingerprint)
+                                     key_fingerprint=f.test_fingerprint, resume_from=resume_from)
+
+    def test_activation_rechecks_readonly_full_payload_before_start(self):
+        self.activate_fixture("full", readonly=True)
+        with patch.object(INSTALL.os, "statvfs", return_value=SimpleNamespace(f_flag=0)):
+            with self.assertRaisesRegex(ValueError, "mounted read-only"):
+                self.control("start", scope="full")
+        self.assertFalse((self.runtime / self.id).exists())
+        self.assertFalse((self.runtime / ACTIVATION["SLOT"]).exists())
+
+    def test_activation_rechecks_readonly_basic_payload_before_start(self):
+        self.activate_fixture("basic", readonly=True)
+        with patch.object(INSTALL.os, "statvfs", return_value=SimpleNamespace(f_flag=0)):
+            with self.assertRaisesRegex(ValueError, "mounted read-only"):
+                self.control("start", scope="basic")
+        self.assertFalse((self.runtime / self.id).exists())
+        self.assertFalse((self.runtime / ACTIVATION["SLOT"]).exists())
+        with patch.object(INSTALL.os, "statvfs", return_value=SimpleNamespace(f_flag=os.ST_RDONLY)):
+            self.assertEqual(self.control("start")["phase"], "active")
+            self.assertEqual(self.control("stop")["phase"], "stopped")
 
     def test_unsigned_v2_builder_refuses_test_driver_and_invalid_stock_plan(self):
         self.activate_fixture()
@@ -345,6 +479,62 @@ print(json.dumps({'schema': 'bunker.amd395-activation-driver/v1', 'identity': id
             self.control("stop", run_id="amd-rc19-other")
         self.assertEqual(json.loads((self.runtime / ACTIVATION["SLOT"]).read_text())["run"], started["identity"])
 
+    def test_basic_resume_preserves_state_and_requires_the_latest_stopped_generation(self):
+        self.activate_fixture()
+        self.control("start")
+        original = self.runtime / self.id
+        marker = original / "state" / "chat"
+        marker.write_bytes(b"fixture chat")
+        next_id, later_id = "amd-rc19-resumed-once", "amd-rc19-resumed-twice"
+        with self.assertRaisesRegex(ValueError, "another run owns"):
+            self.control("resume", run_id=next_id, resume_from=self.id)
+        self.control("stop")
+        before = (original / "activation.json").read_bytes()
+        resumed = self.control("resume", run_id=next_id, resume_from=self.id)
+        self.assertEqual((resumed["phase"], resumed["state_run_id"], resumed["resumed_from"]),
+                         ("active", self.id, self.id))
+        self.control("stop", run_id=next_id)
+        with self.assertRaisesRegex(ValueError, "already has a successor"):
+            self.control("resume", run_id=later_id, resume_from=self.id)
+        again = self.control("resume", run_id=later_id, resume_from=next_id)
+        self.assertEqual((again["state_run_id"], again["resumed_from"]), (self.id, next_id))
+        self.assertEqual((original / "activation.json").read_bytes(), before)
+        self.assertEqual(marker.read_bytes(), b"fixture chat")
+
+    def test_basic_resume_refuses_cross_scope_and_an_unclean_predecessor(self):
+        self.activate_fixture()
+        other = "amd-rc19-resumed-basic"
+        with self.assertRaisesRegex(ValueError, "prepared state is incomplete|prepared selection differs"):
+            self.control("resume", scope="full", run_id=other, resume_from=self.id)
+        self.control("start")
+        self.control("stop")
+        journal = self.runtime / self.id / "activation.json"
+        record = json.loads(journal.read_text())
+        record["first_failure"] = "synthetic stop refusal"
+        journal.write_text(json.dumps(record))
+        with self.assertRaisesRegex(ValueError, "cleanly stopped profile"):
+            self.control("resume", run_id=other, resume_from=self.id)
+        self.assertFalse((journal.parent / "resume-child.json").exists())
+
+    def test_full_resume_reuses_original_storage_and_refuses_a_second_successor(self):
+        self.activate_fixture("full", full_services=True)
+        original = self.runtime / self.id
+        successor = self.runtime / "amd-rc19-full-resumed"
+        for root in (original, successor):
+            root.mkdir(mode=0o700)
+            (root / "xdg-run").mkdir(mode=0o700)
+        self.control("start", scope="full")
+        marker = original / "state/chat"
+        marker.write_bytes(b"fixture chat")
+        inode = marker.stat().st_ino
+        self.control("stop", scope="full")
+        result = self.control("resume", scope="full", run_id=successor.name, resume_from=self.id)
+        self.assertEqual((result["phase"], result["state_run_id"]), ("active", self.id))
+        self.control("stop", scope="full", run_id=successor.name)
+        self.assertEqual((marker.read_bytes(), marker.stat().st_ino), (b"fixture chat", inode))
+        with self.assertRaisesRegex(ValueError, "already has a successor"):
+            self.control("resume", scope="full", run_id="amd-rc19-full-third", resume_from=self.id)
+
     def test_failed_health_preserves_first_failure_until_explicit_stop(self):
         self.activate_fixture()
 
@@ -372,10 +562,31 @@ print(json.dumps({'schema': 'bunker.amd395-activation-driver/v1', 'identity': id
 
     def test_full_cannot_claim_success_with_only_basic_services(self):
         self.activate_fixture(scope="full")
+        runtime = self.runtime / self.id
+        runtime.mkdir(mode=0o700)
+        (runtime / "xdg-run").mkdir(mode=0o700)
         with self.assertRaisesRegex(RuntimeError, "start not confirmed"):
             self.control("start", scope="full")
         data = json.loads((self.runtime / self.id / "activation.json").read_text())
         self.assertIn("wrong service coverage", data["first_failure"])
+
+    def test_full_runtime_refuses_prior_state_and_symlink(self):
+        create = ACTIVATION["create_run_directory"]
+        runtime = self.runtime / self.id
+        runtime.mkdir(mode=0o700)
+        target = runtime / "xdg-run"
+        target.symlink_to(self.runtime)
+        with self.assertRaises((ValueError, OSError)):
+            create(runtime, "full")
+        target.unlink()
+        target.mkdir(mode=0o700)
+        self.assertIsNone(create(runtime, "full"))
+        with self.assertRaisesRegex(ValueError, "run ID already used"):
+            create(runtime, "basic")
+        (runtime / "activation.json").write_text("first result")
+        with self.assertRaisesRegex(ValueError, "preserve prior attempts"):
+            create(runtime, "full")
+        self.assertEqual((runtime / "activation.json").read_text(), "first result")
 
     def test_corrupted_ownership_record_cannot_be_overwritten(self):
         self.activate_fixture()
