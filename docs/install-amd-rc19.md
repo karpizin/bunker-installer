@@ -528,6 +528,10 @@ Use the same identity and arguments with `stop` to retire the owned run.
 After the owned services have stopped, the driver allows a bounded grace
 period for the loopback ports to become bindable. A port that remains
 occupied still blocks a successful stop receipt.
+The native Vulkan runtime is allowed up to 60 seconds to release its GPU
+resources after SIGTERM, as is the Wiki worker. Other native services keep
+the existing 10-second grace; a process that still has not exited is a
+recovery-required failure, not a successful stop.
 
 An ambiguous start, failed readiness or failed stop retains the exclusive
 slot, first failure and private logs; it does not restart automatically or

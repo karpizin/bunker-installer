@@ -739,6 +739,25 @@ class TestServicePlan(unittest.TestCase):
             self.assertEqual(status.call_count, 2)
             self.assertTrue(json.loads((root / D["JOURNAL"]).read_bytes())["entries"][0]["stopped"])
 
+    def test_vulkan_stop_waits_for_gpu_release_without_weakening_other_native_stops(self):
+        _, manifest = fixture()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            driver = D["Driver"](root, root, manifest, {"scope": "full"}, ["boot", 1, 2])
+            entries = [{"id": name, "kind": "native", "pid": pid}
+                       for name, pid in (("vulkan", 101), ("gateway", 102), (D["WIKI_WORKER"], 103))]
+            D["write_journal"](root, {**driver.state, "entries": entries})
+            observed = []
+
+            def stop(entry, token, timeout):
+                self.assertEqual(token, driver.state["token"] + "-" + entry["id"])
+                observed.append((entry["id"], timeout))
+
+            with patch.dict(G, {"stop_native": stop}):
+                driver.stop([])
+            self.assertEqual(observed, [(D["WIKI_WORKER"], 60_000), ("gateway", 10_000), ("vulkan", 60_000)])
+            self.assertTrue(all(entry["stopped"] for entry in json.loads((root / D["JOURNAL"]).read_bytes())["entries"]))
+
     def test_stop_refuses_initialized_container_that_remains_initialized(self):
         _, manifest = fixture()
         with tempfile.TemporaryDirectory() as tmp:

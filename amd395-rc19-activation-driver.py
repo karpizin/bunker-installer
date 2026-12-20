@@ -2690,7 +2690,10 @@ class Driver:
                 continue
             if entry["kind"] == "native":
                 wiki = entry["id"] == WIKI_WORKER
-                stop_native(entry, self.state["token"] + "-" + entry["id"], 60_000 if wiki else 10_000)
+                # The Vulkan runtime may need longer to drain and release GPU memory.
+                # Like the Wiki worker, wait for the owned process to exit normally.
+                grace_ms = 60_000 if wiki or entry["id"] == "vulkan" else 10_000
+                stop_native(entry, self.state["token"] + "-" + entry["id"], grace_ms)
                 if wiki and (self.storage_root / "wiki-oci").is_dir():
                     for lang in ("ru", "zh"):
                         owned = {"container": f"rc19-{self.state['token']}-wiki-{lang}", "store": "wiki-oci"}
