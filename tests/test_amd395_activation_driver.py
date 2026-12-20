@@ -16,7 +16,7 @@ from threading import Thread
 import time
 from types import SimpleNamespace
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import MagicMock, Mock, patch
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -24,6 +24,7 @@ D = runpy.run_path(str(ROOT / "amd395-rc19-activation-driver.py"))
 G = D["validate_plan"].__globals__
 IMAGE = "sha256:" + "a" * 64
 GEMMA = "gemma-4-e4b-it-q6-k"
+SIGNED_MODELS = runpy.run_path(str(ROOT / "install-amd-rc19.py"))["MODELS"]
 
 
 class StoppedPortTests(unittest.TestCase):
@@ -409,10 +410,16 @@ class TestServicePlan(unittest.TestCase):
                 D["validate_plan"](plan, manifest, "full", "gemma")
 
     def test_openclaw_mount_is_private_and_container_has_no_route_to_vulkan(self):
+        for selected in sorted(SIGNED_MODELS):
+            with self.subTest(model=selected):
+                self._assert_openclaw_mount_for_model(selected)
+
+    def _assert_openclaw_mount_for_model(self, selected):
         _, manifest = fixture()
+        manifest["models"][selected] = manifest["models"]["gemma"]
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp).resolve()
-            identity = {"scope": "full", "model": GEMMA, "run_id": "amd-rc19-openclaw", "manifest_sha256": "1" * 64}
+            identity = {"scope": "full", "model": selected, "run_id": "amd-rc19-openclaw", "manifest_sha256": "1" * 64}
             driver = D["Driver"](root, root, manifest, identity, "owned-test")
             owned = root / "state" / D["OPENCLAW"]
             owned.mkdir(mode=0o700, parents=True)
@@ -422,7 +429,7 @@ class TestServicePlan(unittest.TestCase):
             driver.state["entries"].append(entry)
 
             def model_environment(model, grant, context):
-                self.assertEqual((model, context), (GEMMA, D["PROTOCOLIST_CONTEXT"]))
+                self.assertEqual((model, context), (selected, D["PROTOCOLIST_CONTEXT"]))
                 return {"BUNKER_LLM_URL": "http://127.0.0.1:18004", "BUNKER_CORE_LLM_TOKEN": grant,
                         "BUNKER_OPENCLAW_MODEL": model}
 
@@ -449,7 +456,7 @@ class TestServicePlan(unittest.TestCase):
             self.assertEqual(cache.stat().st_mode & 0o777, 0o700)
             self.assertFalse(any("uid=1000,gid=1000,mode=" in arg for arg in call.args))
             self.assertIn("BUNKER_LLM_URL=http://127.0.0.1:18004", call.args)
-            self.assertIn(f"BUNKER_OPENCLAW_MODEL={GEMMA}", call.args)
+            self.assertIn(f"BUNKER_OPENCLAW_MODEL={selected}", call.args)
             token = driver.read_openclaw_grant()
             self.assertEqual(call.kwargs["process_env"]["BUNKER_CORE_LLM_TOKEN"], token)
             self.assertTrue(all(token not in arg for arg in call.args))
@@ -460,8 +467,62 @@ class TestServicePlan(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "new private OpenClaw cache"):
                 driver.container(row, entry, row["argv"], row["env"], None)
             driver.state["identity"]["model"] = "qwen"
-            with self.assertRaisesRegex(ValueError, "requires the selected Gemma"):
+            with self.assertRaisesRegex(ValueError, "requires the signed selected Full model"):
                 driver.start_openclaw(row, entry, row["argv"], row["env"], None)
+
+    def test_full_start_admits_each_signed_model_before_preparation(self):
+        _, manifest = fixture()
+        manifest["models"] = {model: ["gemma-file"] for model in SIGNED_MODELS}
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            for selected in sorted(SIGNED_MODELS):
+                with self.subTest(model=selected):
+                    driver = D["Driver"](root, root, manifest, {"scope": "full", "model": selected}, "owned-test")
+                    with patch.object(driver, "prepare", side_effect=ValueError("reached preparation")) as prepare:
+                        with self.assertRaisesRegex(ValueError, "reached preparation"):
+                            driver.start([])
+                        prepare.assert_called_once_with([])
+            driver = D["Driver"](root, root, manifest, {"scope": "full", "model": "foreign"}, "owned-test")
+            with patch.object(driver, "prepare") as prepare:
+                with self.assertRaisesRegex(ValueError, "requires the signed selected Full model"):
+                    driver.start([])
+                prepare.assert_not_called()
+
+    def test_openclaw_relay_uses_selected_model_and_rejects_foreign_generation(self):
+        _, manifest = fixture()
+        manifest["models"] = {model: ["gemma-file"] for model in SIGNED_MODELS}
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            for selected in sorted(SIGNED_MODELS):
+                with self.subTest(model=selected):
+                    identity = {"scope": "full", "model": selected, "run_id": "amd-rc19-openclaw"}
+                    driver = D["Driver"](root, root, manifest, identity, "owned-test")
+                    row = D["openclaw_service"](18789)
+                    driver.state["entries"] = [{"id": D["OPENCLAW"], "container": "owned-openclaw",
+                                                "store": D["OPENCLAW_STORE"]}]
+                    saved = copy.deepcopy(driver.state)
+                    relay = Mock()
+                    relay.return_value.ready.wait.return_value = True
+                    stopped = Mock()
+                    stopped.return_value.is_set.return_value = True
+                    with (patch.dict(G, {"read_json": Mock(return_value=saved), "namespace": Mock(return_value="owned-test"),
+                                          "owned_proc": Mock(return_value=True), "Event": stopped,
+                                          "OpenClawStatusServer": MagicMock()}),
+                          patch.dict(os.environ, {D["OWNER_ENV"]: "synthetic-owner"}),
+                          patch.object(G["signal"], "signal"),
+                          patch.object(G["subprocess"], "Popen"),
+                          patch.object(driver, "read_openclaw_grant", return_value="a" * 64),
+                          patch.object(driver, "load_apple_openclaw_transport", return_value={"Relay": relay, "GUEST": "guest"}),
+                          patch.object(driver, "engine_env", return_value={}),
+                          patch.object(driver, "container_status", return_value=("running", 0))):
+                        rows = [row, {"id": "gateway", "port": 18080}]
+                        driver.supervise_openclaw(rows)
+                        self.assertEqual(relay.call_args.args[1:4], (18080, selected, "a" * 64))
+                        self.assertEqual(relay.return_value.close.call_args.kwargs, {"timeout": 3})
+                        foreign = saved | {"identity": saved["identity"] | {"model": "foreign"}}
+                        G["read_json"].return_value = foreign
+                        with self.assertRaisesRegex(ValueError, "foreign OpenClaw supervisor"):
+                            driver.supervise_openclaw(rows)
 
     def test_openclaw_status_endpoint_does_not_forward_openclaw_actions(self):
         with D["OpenClawStatusServer"](("127.0.0.1", 0), D["OpenClawStatusHandler"]) as server:
